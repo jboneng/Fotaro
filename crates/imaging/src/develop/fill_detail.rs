@@ -10,6 +10,8 @@
 use image::{Rgb, RgbImage};
 
 use super::heal::FillInput;
+use rayon::prelude::*;
+
 use super::local::box_blur_par;
 
 /// A fill ready to keep: its picture, the part of the photo it covers (0..1), how much
@@ -347,6 +349,9 @@ fn with_detail(input: &FillInput, out: &RgbImage, how: &Finish) -> Option<Finish
             .collect()
     });
 
+    let fine_from = match_finely(&guide, &hole, &other, &from, m, side, seed);
+    let g = fine_from.side;
+    let kg = side as f32 / g as f32;
     let (bx, by) = (x0.saturating_sub(MARGIN), y0.saturating_sub(MARGIN));
     let (bw, bh) = ((x1 + MARGIN).min(side) - bx, (y1 + MARGIN).min(side) - by);
     let picture = RgbImage::from_fn(bw as u32, bh as u32, |px, py| {
@@ -356,16 +361,247 @@ fn with_detail(input: &FillInput, out: &RgbImage, how: &Finish) -> Option<Finish
             return *input.image.get_pixel(x as u32, y as u32);
         }
         let cell = ((y as f32 / k) as usize).min(m - 1) * m + ((x as f32 / k) as usize).min(m - 1);
-        let (dx, dy) = from[cell];
-        let sx = (x as isize + (f32::from(dx) * k).round() as isize).clamp(0, side as isize - 1) as usize;
-        let sy = (y as isize + (f32::from(dy) * k).round() as isize).clamp(0, side as isize - 1) as usize;
-        let coarse = sample(&guide, m, (x as f32 + 0.5) / k - 0.5, (y as f32 + 0.5) / k - 0.5);
-        Rgb(std::array::from_fn(|c| (coarse[c] + fine[c][sy * side + sx]).round().clamp(0.0, 255.0) as u8))
+        // Where from: the place found finely, or (none there) the cell's.
+        let at = ((y as f32 / kg) as usize).min(g - 1) * g + ((x as f32 / kg) as usize).min(g - 1);
+        let (dx, dy, sure) = match fine_from.from[at] {
+            Some((dx, dy)) => (f32::from(dx) * kg, f32::from(dy) * kg, fine_from.sure[at]),
+            None => (f32::from(from[cell].0) * k, f32::from(from[cell].1) * k, 0.0),
+        };
+        let sx = (x as isize + dx.round() as isize).clamp(0, side as isize - 1) as usize;
+        let sy = (y as isize + dy.round() as isize).clamp(0, side as isize - 1) as usize;
+        let s = sy * side + sx;
+        let (u, v) = ((x as f32 + 0.5) / k - 0.5, (y as f32 + 0.5) / k - 0.5);
+        let coarse = sample(&guide, m, u, v);
+        let mut value: [f32; 3] = std::array::from_fn(|c| coarse[c] + fine[c][s]);
+        if sure > 0.0 && mask[s] == 0 && !input.other_at(s) {
+            // The photo's own pixel from there, on the model's broad light and colour here.
+            let here = sample(&fine_from.broad, m, u, v);
+            let there =
+                sample(&fine_from.broad_kept, m, (sx as f32 + 0.5) / k - 0.5, (sy as f32 + 0.5) / k - 0.5);
+            for c in 0..3 {
+                let whole = here[c] + f32::from(photo[3 * s + c]) - there[c];
+                value[c] += sure * (whole - value[c]);
+            }
+        }
+        Rgb(value.map(|v| v.round().clamp(0.0, 255.0) as u8))
     });
     let [l, t, rr, b] = input.rect;
     let (fw, fh) = ((rr - l) / side as f32, (b - t) / side as f32);
     let rect = [l + bx as f32 * fw, t + by as f32 * fh, l + (bx + bw) as f32 * fw, t + (by + bh) as f32 * fh];
     Some(FinishedFill { picture, rect, detail: 1.0, full: true })
+}
+
+/// How broad the light and colour kept from the model are where the photo's own pixels
+/// are taken whole: a blur this many cells to either side, three times over.
+const BROAD: usize = 3;
+/// Half the side of what is compared finely (7 × 7), in fine cells.
+const FINE_PATCH: isize = 3;
+/// How far apart (of 255, as a spread over what is compared) the model's picture and the
+/// place found may be in their middle sizes for the photo's pixels to be taken whole, and
+/// from where on only its finest detail is taken: there the model drew something the
+/// photo has nowhere, and its picture stands.
+const SURE: [f32; 2] = [7.0, 16.0];
+/// Places this little apart in how alike they are (summed over what is compared: about
+/// 3 of 255 each) are as good as each other.
+const WITHIN_GRAIN: f32 = 1300.0;
+
+/// Where each part of the hole takes from, found finely (see [`match_finely`]).
+struct FineFrom {
+    /// The side of the fine grid over the crop.
+    side: usize,
+    /// Per fine cell of the hole: how far away its place is (fine cells). `None` outside
+    /// the hole and where no place was found.
+    from: Vec<Option<(i16, i16)>>,
+    /// How alike the place is (0: only its finest detail is to be taken, 1: all of it).
+    sure: Vec<f32>,
+    /// The model's picture, broadly (at the model's size): the light and colour that stay.
+    broad: Vec<[f32; 3]>,
+    /// The same from the photo to keep only (nothing of what is removed in it).
+    broad_kept: Vec<[f32; 3]>,
+}
+
+/// The places `from` (per cell of the model's picture `guide`, `m` square) found again
+/// twice as finely, and how alike each is. A cell is several photo pixels wide, and an
+/// edge copied from a place a few pixels off lies beside the edge the model drew: soft,
+/// with a halo. What is compared here is the picture's middle sizes (it less its own
+/// broad blur: edges and texture, whatever the light), which say where an edge is far
+/// more finely than a cell; around the hole, the photo's own, so that what is copied goes
+/// on from what is there. Only near the place already found: which place is settled.
+fn match_finely(
+    guide: &[[f32; 3]],
+    hole: &[bool],
+    other: &[bool],
+    from: &[(i16, i16)],
+    m: usize,
+    side: usize,
+    seed: u64,
+) -> FineFrom {
+    let g = (2 * m).min(side).max(m);
+    let s = g as f32 / m as f32;
+    // Broadly: the picture as it is, and the photo to keep alone.
+    let blur =
+        |v: &[f32]| box_blur_par(&box_blur_par(&box_blur_par(v, m, m, BROAD), m, m, BROAD), m, m, BROAD);
+    let keep: Vec<f32> = (0..m * m).map(|i| if hole[i] || other[i] { 0.0 } else { 1.0 }).collect();
+    let kept = blur(&keep);
+    let mut broad = vec![[0.0f32; 3]; m * m];
+    let mut broad_kept = vec![[0.0f32; 3]; m * m];
+    for c in 0..3 {
+        let plane: Vec<f32> = guide.iter().map(|p| p[c]).collect();
+        let all = blur(&plane);
+        let masked: Vec<f32> = plane.iter().zip(&keep).map(|(p, k)| p * k).collect();
+        let part = blur(&masked);
+        for i in 0..m * m {
+            broad[i][c] = all[i];
+            broad_kept[i][c] = if kept[i] > 0.05 { part[i] / kept[i] } else { all[i] };
+        }
+    }
+    // The middle sizes, on the fine grid: of the model's picture, and of the photo to keep.
+    let middle = |low: &[[f32; 3]]| -> Vec<[f32; 3]> {
+        let d: Vec<[f32; 3]> =
+            guide.iter().zip(low).map(|(p, l)| [p[0] - l[0], p[1] - l[1], p[2] - l[2]]).collect();
+        (0..g * g)
+            .into_par_iter()
+            .map(|i| sample(&d, m, ((i % g) as f32 + 0.5) / s - 0.5, ((i / g) as f32 + 0.5) / s - 0.5))
+            .collect()
+    };
+    let (drawn, real) = (middle(&broad), middle(&broad_kept));
+    let cell_of = |i: usize| {
+        let (x, y) = ((((i % g) as f32 + 0.5) / s) as usize, (((i / g) as f32 + 0.5) / s) as usize);
+        y.min(m - 1) * m + x.min(m - 1)
+    };
+    let hole_g: Vec<bool> = (0..g * g).map(|i| hole[cell_of(i)]).collect();
+    let other_g: Vec<bool> = (0..g * g).map(|i| other[cell_of(i)]).collect();
+    // Places to take from: all of what is compared there is photo to keep.
+    let gi = g as isize;
+    let reach = FINE_PATCH + 1;
+    let mut near = vec![0u32; (g + 1) * (g + 1)];
+    for y in 0..g {
+        for x in 0..g {
+            near[(y + 1) * (g + 1) + x + 1] = u32::from(hole_g[y * g + x] || other_g[y * g + x])
+                + near[y * (g + 1) + x + 1]
+                + near[(y + 1) * (g + 1) + x]
+                - near[y * (g + 1) + x];
+        }
+    }
+    let free = |x: isize, y: isize| {
+        if x < reach || y < reach || x >= gi - reach || y >= gi - reach {
+            return false;
+        }
+        let (l, t, r, b) =
+            ((x - reach) as usize, (y - reach) as usize, (x + reach + 1) as usize, (y + reach + 1) as usize);
+        near[b * (g + 1) + r] + near[t * (g + 1) + l] == near[t * (g + 1) + r] + near[b * (g + 1) + l]
+    };
+    // How unlike a part of the hole and a place are: in the hole the model's picture
+    // against the photo there, around it the photo against the photo (twice as dear:
+    // that is what the fill has to go on from). Also how much of it was in the hole.
+    let cost = |tx: isize, ty: isize, sx: isize, sy: isize, limit: f32| -> (f32, f32, f32) {
+        let (mut sum, mut inside, mut n) = (0.0f32, 0.0f32, 0.0f32);
+        for dy in -FINE_PATCH..=FINE_PATCH {
+            let t_row = (ty + dy).clamp(0, gi - 1) * gi;
+            let s_row = (sy + dy) * gi;
+            for dx in -FINE_PATCH..=FINE_PATCH {
+                let t = (t_row + (tx + dx).clamp(0, gi - 1)) as usize;
+                let b = real[(s_row + sx + dx) as usize];
+                let (a, dear) = if hole_g[t] {
+                    (drawn[t], 1.0)
+                } else if other_g[t] {
+                    continue;
+                } else {
+                    (real[t], 2.0)
+                };
+                let d = (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2);
+                sum += dear * d;
+                if dear == 1.0 {
+                    inside += d;
+                    n += 3.0;
+                }
+            }
+            if sum > limit {
+                break;
+            }
+        }
+        (sum, inside, n)
+    };
+    let mut state = seed ^ 0xD1B5_4A32_D192_ED03;
+    let mut random = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let cells: Vec<(isize, isize)> = (0..gi)
+        .flat_map(|y| (0..gi).map(move |x| (x, y)))
+        .filter(|(x, y)| hole_g[(y * gi + x) as usize])
+        .collect();
+    let mut fine: Vec<Option<(i16, i16)>> = vec![None; g * g];
+    let mut best = vec![f32::MAX; g * g];
+    for &(x, y) in &cells {
+        let i = (y * gi + x) as usize;
+        let (dx, dy) = from[cell_of(i)];
+        let (dx, dy) = ((f32::from(dx) * s).round() as isize, (f32::from(dy) * s).round() as isize);
+        // The cell's place, or the nearest to it that can be taken from.
+        let found = (0..3isize)
+            .flat_map(|r| (-r..=r).flat_map(move |oy| (-r..=r).map(move |ox| (ox, oy))))
+            .find(|(ox, oy)| free(x + dx + ox, y + dy + oy));
+        if let Some((ox, oy)) = found {
+            fine[i] = Some(((dx + ox) as i16, (dy + oy) as i16));
+            best[i] = cost(x, y, x + dx + ox, y + dy + oy, f32::MAX).0;
+        }
+    }
+    for pass in 0..2 {
+        let back = pass % 2 == 1;
+        let step: isize = if back { 1 } else { -1 };
+        for n in 0..cells.len() {
+            let (x, y) = cells[if back { cells.len() - 1 - n } else { n }];
+            let i = (y * gi + x) as usize;
+            let consider =
+                |sx: isize, sy: isize, slack: f32, fine: &mut [Option<(i16, i16)>], best: &mut [f32]| {
+                    let d = ((sx - x) as i16, (sy - y) as i16);
+                    if free(sx, sy) && fine[i] != Some(d) {
+                        // (As good within the grain counts as the same: a neighbour's place is
+                        // kept, another only taken when it is clearly better.)
+                        let limit = if best[i] == f32::MAX {
+                            f32::MAX
+                        } else {
+                            best[i] * (1.0 + slack) + slack.signum() * WITHIN_GRAIN
+                        };
+                        let c = cost(x, y, sx, sy, limit).0;
+                        if c < limit {
+                            (best[i], fine[i]) = (c, Some(d));
+                        }
+                    }
+                };
+            // A neighbour's answer, moved along with us: what is copied from side by
+            // side has no seam in it.
+            for (nx, ny) in [(x + step, y), (x, y + step)] {
+                if nx >= 0
+                    && ny >= 0
+                    && nx < gi
+                    && ny < gi
+                    && let Some((dx, dy)) = fine[(ny * gi + nx) as usize]
+                {
+                    consider(x + isize::from(dx), y + isize::from(dy), 0.08, &mut fine, &mut best);
+                }
+            }
+            // Around the best so far, ever nearer.
+            for radius in [4isize, 2, 1, 1] {
+                let Some((dx, dy)) = fine[i] else { break };
+                let span = (2 * radius + 1) as u64;
+                let sx = x + isize::from(dx) + (random() % span) as isize - radius;
+                let sy = y + isize::from(dy) + (random() % span) as isize - radius;
+                consider(sx, sy, -0.02, &mut fine, &mut best);
+            }
+        }
+    }
+    let mut sure = vec![0.0f32; g * g];
+    for &(x, y) in &cells {
+        let i = (y * gi + x) as usize;
+        if let Some((dx, dy)) = fine[i] {
+            let (_, inside, n) = cost(x, y, x + isize::from(dx), y + isize::from(dy), f32::MAX);
+            sure[i] = 1.0 - smoothstep(SURE[0], SURE[1], (inside / n.max(1.0)).sqrt());
+        }
+    }
+    FineFrom { side: g, from: fine, sure, broad, broad_kept }
 }
 
 /// The depth map's values (0..255, more is nearer) a cell of the crop `rect` at the model's
@@ -656,6 +892,45 @@ mod tests {
         assert_eq!(done.picture.get_pixel(0, 0), input.image.get_pixel(at(done.rect[0]), at(done.rect[1])));
         assert_eq!(finish_fill(&input, &out, 1).picture, done.picture);
         assert_ne!(finish_fill(&input, &out, 2).picture, done.picture, "another seed, other places");
+    }
+
+    #[test]
+    fn an_edge_through_a_large_fill_stays_sharp() {
+        // A slanting edge (dark below, light above) through the hole; the model's picture
+        // is the photo made small. The cells are 4 pixels wide: copied from a place found
+        // only to the cell, the edge would lie up to 2 pixels beside itself.
+        let (side, m) = (1024u32, 256u32);
+        let level = |x: f32, y: f32| if y > 300.0 + 0.37 * x { 70.0 } else { 190.0 };
+        let grain = super::super::heal::noise_plane(0, 0, side as usize, side as usize, 1.0, 5);
+        let image = RgbImage::from_fn(side, side, |x, y| {
+            let v = level(x as f32, y as f32) + 6.0 * grain[(y * side + x) as usize];
+            Rgb([v.round().clamp(0.0, 255.0) as u8; 3])
+        });
+        let inside = |x: u32, y: u32| (x as f32 - 512.0).hypot(y as f32 - 490.0) < 150.0;
+        let mask = GrayImage::from_fn(side, side, |x, y| Luma([if inside(x, y) { 255 } else { 0 }]));
+        let out = image::imageops::resize(&image, m, m, image::imageops::FilterType::Triangle);
+        let input = FillInput {
+            image,
+            mask,
+            others: GrayImage::new(0, 0),
+            rect: [0.0, 0.0, 1.0, 1.0],
+            gains: [1.0; 3],
+        };
+        let done = finish_fill(&input, &out, 1);
+        assert!(done.full);
+        // Next to the edge (2 to 6 pixels off it) the fill is at the level of its side.
+        let (bx, by) =
+            ((done.rect[0] * side as f32).round() as u32, (done.rect[1] * side as f32).round() as u32);
+        let (mut off, mut n) = (0.0f32, 0.0f32);
+        for (px, py, p) in done.picture.enumerate_pixels() {
+            let (x, y) = (bx + px, by + py);
+            let from_edge = (y as f32 - 300.0 - 0.37 * x as f32).abs() / 1.0f32.hypot(0.37);
+            if inside(x, y) && (2.0..6.0).contains(&from_edge) {
+                off += (f32::from(p[0]) - level(x as f32, y as f32)).abs();
+                n += 1.0;
+            }
+        }
+        assert!(off / n < 9.0, "{} off beside the edge", off / n);
     }
 
     #[test]

@@ -118,6 +118,11 @@ fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&out)?;
     let store = out.join("fills");
     set_mask_store(Some(store.clone()));
+    let needed = [segment::AiModel::RemoveBest];
+    if !segment::ready(&needed) {
+        segment::ensure(&needed, &mut |share, what| eprint!("\r{what} {:.0}%   ", share * 100.0))?;
+        eprintln!();
+    }
     let photos: Vec<PathBuf> = if photos.is_empty() {
         PHOTOS.iter().map(PathBuf::from).filter(|p| p.exists()).collect()
     } else {
