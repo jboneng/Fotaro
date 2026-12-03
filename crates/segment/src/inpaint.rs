@@ -24,7 +24,7 @@ fn check(img: &RgbImage, mask: &GrayImage) -> Result<()> {
 /// The model's output where the mask is, the input elsewhere (models soften what they
 /// keep).
 pub(crate) fn composite(img: &RgbImage, mask: &GrayImage, out: impl Fn(u32, u32) -> [f32; 3]) -> RgbImage {
-    RgbImage::from_fn(SIZE, SIZE, |x, y| {
+    RgbImage::from_fn(img.width(), img.height(), |x, y| {
         let a = f32::from(mask.get_pixel(x, y)[0]) / 255.0;
         let p = img.get_pixel(x, y);
         let o = out(x, y);
@@ -38,8 +38,12 @@ pub(crate) fn composite(img: &RgbImage, mask: &GrayImage, out: impl Fn(u32, u32)
 /// LaMa (big-lama, Carve's ONNX export): image 0..1 and a binary mask (1: fill) in,
 /// 0..255 out.
 pub fn lama(model: &mut Model, img: &RgbImage, mask: &GrayImage) -> Result<RgbImage> {
-    check(img, mask)?;
-    let n = (SIZE * SIZE) as usize;
+    // (Whatever square size the export was made for: 512, or larger for large holes.)
+    let side = img.width();
+    if img.height() != side || mask.dimensions() != (side, side) {
+        bail!("inpainting needs a square image and a mask of its size");
+    }
+    let n = (side * side) as usize;
     let mut pixels = vec![0.0f32; 3 * n];
     for (i, p) in img.pixels().enumerate() {
         for c in 0..3 {
@@ -47,7 +51,7 @@ pub fn lama(model: &mut Model, img: &RgbImage, mask: &GrayImage) -> Result<RgbIm
         }
     }
     let holes: Vec<f32> = mask.pixels().map(|m| if m[0] > 127 { 1.0 } else { 0.0 }).collect();
-    let s = SIZE as usize;
+    let s = side as usize;
     let image = Tensor::from_array(([1usize, 3, s, s], pixels))?;
     let mask_t = Tensor::from_array(([1usize, 1, s, s], holes))?;
     let outputs = model.session.run(ort::inputs!["image" => image, "mask" => mask_t])?;
@@ -55,7 +59,7 @@ pub fn lama(model: &mut Model, img: &RgbImage, mask: &GrayImage) -> Result<RgbIm
     // Some exports give 0..1, Carve's 0..255.
     let k = if out.iter().fold(0.0f32, |m, v| m.max(*v)) > 2.0 { 1.0 } else { 255.0 };
     Ok(composite(img, mask, |x, y| {
-        let i = (y * SIZE + x) as usize;
+        let i = (y * side + x) as usize;
         [out[i] * k, out[n + i] * k, out[2 * n + i] * k]
     }))
 }

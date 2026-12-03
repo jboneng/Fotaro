@@ -255,13 +255,32 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The model's fill of the input, as the app asks for it (at 512 px).
+/// The model's fill of the input, as the app asks for it (at 512 px). `FILL_MODEL=<file>`
+/// tries another LaMa export, made for `FILL_SIZE` pixels square (512 without it), on the
+/// GPU or (`FILL_DEVICE=cpu`) the CPU.
 fn model(input: &FillInput) -> anyhow::Result<RgbImage> {
-    let s = segment::inpaint::SIZE;
+    static OTHER: std::sync::Mutex<Option<segment::Model>> = std::sync::Mutex::new(None);
+    let other = std::env::var("FILL_MODEL").ok();
+    let s = match &other {
+        Some(_) => std::env::var("FILL_SIZE").ok().and_then(|v| v.parse().ok()).unwrap_or(512),
+        None => segment::inpaint::SIZE,
+    };
     let img = imageops::resize(&input.image, s, s, imageops::FilterType::Lanczos3);
     let mask = imageops::resize(&input.model_mask(), s, s, imageops::FilterType::Triangle);
     let mask = GrayImage::from_fn(s, s, |x, y| Luma([if mask.get_pixel(x, y)[0] > 0 { 255 } else { 0 }]));
-    Ok(segment::remove(&img, &mask, true, true)?.0)
+    let Some(path) = other else { return Ok(segment::remove(&img, &mask, true, true)?.0) };
+    let mut loaded = OTHER.lock().unwrap_or_else(|e| e.into_inner());
+    if loaded.is_none() {
+        let cpu = std::env::var("FILL_DEVICE").is_ok_and(|d| d.eq_ignore_ascii_case("cpu"));
+        let device = if cpu { segment::Device::Cpu } else { segment::Device::DirectMl };
+        let started = std::time::Instant::now();
+        *loaded = Some(segment::Model::load(Path::new(&path), device)?);
+        eprintln!("{path} loaded on {} in {:.1?}", device.label(), started.elapsed());
+    }
+    let started = std::time::Instant::now();
+    let out = segment::inpaint::lama(loaded.as_mut().expect("just loaded"), &img, &mask)?;
+    eprintln!("filled at {s} px in {:.1?}", started.elapsed());
+    Ok(out)
 }
 
 /// The pictures side by side at full size: a window around the hole's middle (the first
