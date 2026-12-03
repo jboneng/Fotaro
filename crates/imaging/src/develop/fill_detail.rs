@@ -6,6 +6,10 @@
 //! copied from real pixels around the hole: for each part of the hole, from the place
 //! outside it that looks most alike at the model's size (PatchMatch). Copied, not
 //! averaged, so grain stays grain.
+//!
+//! Before that the model's picture is itself rebuilt from the photo at the model's size
+//! (`rebuilt`): what the model drew softly or smeared comes out with the photo's
+//! own edges, laid out as the model drew.
 
 use image::{Rgb, RgbImage};
 
@@ -54,11 +58,14 @@ pub struct Finish<'a> {
     /// Take the detail from about this far from each part of the hole (of the crop's
     /// side, right and down), when a place there is alike enough.
     pub prefer: Option<[f32; 2]>,
+    /// Rebuild the model's picture from the photo before its detail is added: what
+    /// it drew softly comes out with the photo's own edges.
+    pub rebuild: bool,
 }
 
 impl Default for Finish<'_> {
     fn default() -> Self {
-        Finish { seed: 0, depth: None, border: true, calm: true, prefer: None }
+        Finish { seed: 0, depth: None, border: true, calm: true, prefer: None, rebuild: true }
     }
 }
 
@@ -329,7 +336,12 @@ fn with_detail(input: &FillInput, out: &RgbImage, how: &Finish) -> Option<Finish
     let taken: Vec<bool> = hole.iter().zip(&other).map(|(h, o)| *h || *o).collect();
     let far = depth.and_then(|d| distances(input.rect, d, &taken, m));
     let prefer = how.prefer.map(|p| (p[0] * m as f32, p[1] * m as f32));
-    let from = patch_match(&guide, &hole, &taken, m, seed, far.as_ref(), prefer)?;
+    let (guide, from) = if how.rebuild {
+        rebuilt(&guide, &hole, &taken, m, seed, far.as_ref(), prefer)?
+    } else {
+        let from = patch_match(&guide, &hole, &taken, m, seed, far.as_ref(), prefer)?;
+        (guide, from)
+    };
 
     // The photo's fine layer: each channel less its own blur at the size the model can
     // hold, the blur taken from outside the hole only (nothing of what is removed in it).
@@ -391,6 +403,107 @@ fn with_detail(input: &FillInput, out: &RgbImage, how: &Finish) -> Option<Finish
     Some(FinishedFill { picture, rect, detail: 1.0, full: true })
 }
 
+/// Per cell of a picture: how far away (in cells) the place is that it takes from.
+type Places = Vec<(i16, i16)>;
+
+/// How many times the model's picture is rebuilt from the photo.
+const REBUILDS: usize = 3;
+/// Up to this far (of 255) off the model's picture, what was rebuilt is the same thing
+/// in another tone; from the second on it is another thing.
+const DRIFT: [f32; 2] = [8.0, 20.0];
+
+/// The model's picture `guide` (`m` square) rebuilt in the hole from the photo around it,
+/// and the place each cell of the hole then takes from. The model says what goes where;
+/// what it drew is often soft. So each cell's surroundings are looked up in the photo
+/// (see [`patch_match`]), every place found says what it would put on the cells it
+/// covers, and those are averaged (the more alike the place, the more it counts); then
+/// again from the picture so made, a few times over. What comes out is made of the
+/// photo's own parts, laid out as the model drew.
+///
+/// In something smooth (a sky) places a shade lighter or darker look as alike as the
+/// right one, and taken as they are they leave it in bands: where the rebuilt picture
+/// is only a little off the model's, and broadly so, it is put back on the model's tone.
+fn rebuilt(
+    guide: &[[f32; 3]],
+    hole: &[bool],
+    taken: &[bool],
+    m: usize,
+    seed: u64,
+    depths: Option<&(Vec<f32>, Vec<f32>)>,
+    prefer: Option<(f32, f32)>,
+) -> Option<(Vec<[f32; 3]>, Places)> {
+    let mi = m as isize;
+    let drawn = guide;
+    let mut guide = guide.to_vec();
+    let mut start: Option<Vec<(i16, i16)>> = None;
+    let blur =
+        |v: &[f32]| box_blur_par(&box_blur_par(&box_blur_par(v, m, m, BROAD), m, m, BROAD), m, m, BROAD);
+    let inside: Vec<f32> = hole.iter().map(|h| f32::from(u8::from(*h))).collect();
+    let all = blur(&inside);
+    for round in 0..=REBUILDS {
+        let passes = if round == 0 { 5 } else { 2 };
+        let (from, unlike) =
+            patch_match_from(&guide, hole, taken, m, seed, depths, prefer, start.as_deref(), passes)?;
+        if round == REBUILDS {
+            return Some((guide, from));
+        }
+        let voted: Vec<Option<[f32; 3]>> = (0..m * m)
+            .into_par_iter()
+            .map(|i| {
+                if !hole[i] {
+                    return None;
+                }
+                let (x, y) = ((i % m) as isize, (i / m) as isize);
+                let (mut sum, mut n) = ([0.0f32; 3], 0.0f32);
+                for dy in -PATCH..=PATCH {
+                    for dx in -PATCH..=PATCH {
+                        let (qx, qy) = (x - dx, y - dy);
+                        if qx < 0 || qy < 0 || qx >= mi || qy >= mi {
+                            continue;
+                        }
+                        let q = (qy * mi + qx) as usize;
+                        if !hole[q] {
+                            continue;
+                        }
+                        // What the place of `q` has where we are from it.
+                        let s = ((y + isize::from(from[q].1)) * mi + x + isize::from(from[q].0)) as usize;
+                        let w = (unlike[q] / 147.0 + 20.0).powi(-3);
+                        for c in 0..3 {
+                            sum[c] += w * guide[s][c];
+                        }
+                        n += w;
+                    }
+                }
+                (n > 0.0).then(|| sum.map(|v| v / n))
+            })
+            .collect();
+        // How far off the model's picture, where that is a difference in tone.
+        let mut same = vec![0.0f32; m * m];
+        let mut off = [vec![0.0f32; m * m], vec![0.0f32; m * m], vec![0.0f32; m * m]];
+        for i in 0..m * m {
+            if let Some(v) = voted[i] {
+                let d: [f32; 3] = std::array::from_fn(|c| v[c] - drawn[i][c]);
+                let most = d.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+                same[i] = 1.0 - smoothstep(DRIFT[0], DRIFT[1], most);
+                for c in 0..3 {
+                    off[c][i] = same[i] * d[c];
+                }
+            }
+        }
+        let weight = blur(&same);
+        let off = off.map(|plane| blur(&plane));
+        for i in 0..m * m {
+            if let Some(v) = voted[i] {
+                // (Little around that is the same thing: no tone to go back to.)
+                let much = smoothstep(0.3, 0.7, weight[i] / all[i].max(1e-6));
+                guide[i] = std::array::from_fn(|c| v[c] - much * off[c][i] / weight[i].max(1e-6));
+            }
+        }
+        start = Some(from);
+    }
+    None
+}
+
 /// How broad the light and colour kept from the model are where the photo's own pixels
 /// are taken whole: a blur this many cells to either side, three times over.
 const BROAD: usize = 3;
@@ -404,6 +517,27 @@ const SURE: [f32; 2] = [7.0, 16.0];
 /// Places this little apart in how alike they are (summed over what is compared: about
 /// 3 of 255 each) are as good as each other.
 const WITHIN_GRAIN: f32 = 1300.0;
+
+/// The picture `guide` (`m` square) broadly: all of it, and what of it is to `keep`
+/// (1, else 0) alone, with nothing of the rest in it.
+fn broadly(guide: &[[f32; 3]], keep: &[f32], m: usize) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
+    let blur =
+        |v: &[f32]| box_blur_par(&box_blur_par(&box_blur_par(v, m, m, BROAD), m, m, BROAD), m, m, BROAD);
+    let kept = blur(keep);
+    let mut broad = vec![[0.0f32; 3]; m * m];
+    let mut broad_kept = vec![[0.0f32; 3]; m * m];
+    for c in 0..3 {
+        let plane: Vec<f32> = guide.iter().map(|p| p[c]).collect();
+        let all = blur(&plane);
+        let masked: Vec<f32> = plane.iter().zip(keep).map(|(p, k)| p * k).collect();
+        let part = blur(&masked);
+        for i in 0..m * m {
+            broad[i][c] = all[i];
+            broad_kept[i][c] = if kept[i] > 0.05 { part[i] / kept[i] } else { all[i] };
+        }
+    }
+    (broad, broad_kept)
+}
 
 /// Where each part of the hole takes from, found finely (see [`match_finely`]).
 struct FineFrom {
@@ -439,22 +573,8 @@ fn match_finely(
     let g = (2 * m).min(side).max(m);
     let s = g as f32 / m as f32;
     // Broadly: the picture as it is, and the photo to keep alone.
-    let blur =
-        |v: &[f32]| box_blur_par(&box_blur_par(&box_blur_par(v, m, m, BROAD), m, m, BROAD), m, m, BROAD);
     let keep: Vec<f32> = (0..m * m).map(|i| if hole[i] || other[i] { 0.0 } else { 1.0 }).collect();
-    let kept = blur(&keep);
-    let mut broad = vec![[0.0f32; 3]; m * m];
-    let mut broad_kept = vec![[0.0f32; 3]; m * m];
-    for c in 0..3 {
-        let plane: Vec<f32> = guide.iter().map(|p| p[c]).collect();
-        let all = blur(&plane);
-        let masked: Vec<f32> = plane.iter().zip(&keep).map(|(p, k)| p * k).collect();
-        let part = blur(&masked);
-        for i in 0..m * m {
-            broad[i][c] = all[i];
-            broad_kept[i][c] = if kept[i] > 0.05 { part[i] / kept[i] } else { all[i] };
-        }
-    }
+    let (broad, broad_kept) = broadly(guide, &keep, m);
     // The middle sizes, on the fine grid: of the model's picture, and of the photo to keep.
     let middle = |low: &[[f32; 3]]| -> Vec<[f32; 3]> {
         let d: Vec<[f32; 3]> =
@@ -698,6 +818,23 @@ fn patch_match(
     depths: Option<&(Vec<f32>, Vec<f32>)>,
     prefer: Option<(f32, f32)>,
 ) -> Option<Vec<(i16, i16)>> {
+    patch_match_from(guide, hole, taken, m, seed, depths, prefer, None, 5).map(|(from, _)| from)
+}
+
+/// [`patch_match`] in `passes` passes, going on from the places `start` where given, and
+/// with how unlike each cell's place was left.
+#[allow(clippy::too_many_arguments)]
+fn patch_match_from(
+    guide: &[[f32; 3]],
+    hole: &[bool],
+    taken: &[bool],
+    m: usize,
+    seed: u64,
+    depths: Option<&(Vec<f32>, Vec<f32>)>,
+    prefer: Option<(f32, f32)>,
+    start: Option<&[(i16, i16)]>,
+    passes: usize,
+) -> Option<(Places, Vec<f32>)> {
     let mi = m as isize;
     // Places to take from: a patch and a little more with nothing of the hole in it.
     let reach = PATCH + 2;
@@ -781,10 +918,16 @@ fn patch_match(
             }
         }
         let i = (y * mi + x) as usize;
+        if let Some(start) = start {
+            let (ax, ay) = (x + isize::from(start[i].0), y + isize::from(start[i].1));
+            if free(ax, ay) {
+                (sx, sy) = (ax as i16, ay as i16);
+            }
+        }
         from[i] = (sx - x as i16, sy - y as i16);
         best[i] = cost(x, y, isize::from(sx), isize::from(sy), f32::MAX);
     }
-    for pass in 0..5 {
+    for pass in 0..passes {
         let back = pass % 2 == 1;
         let step: isize = if back { 1 } else { -1 };
         for n in 0..cells.len() {
@@ -821,7 +964,7 @@ fn patch_match(
             }
         }
     }
-    Some(from)
+    Some((from, best))
 }
 
 #[cfg(test)]
@@ -931,6 +1074,57 @@ mod tests {
             }
         }
         assert!(off / n < 9.0, "{} off beside the edge", off / n);
+    }
+
+    #[test]
+    fn an_edge_the_model_drew_softly_is_rebuilt_from_the_photo() {
+        // The scene of the test above, but in the hole the model drew the edge as a blur
+        // several cells wide (what it does across a large hole).
+        let (side, m) = (1024u32, 256u32);
+        let level = |x: f32, y: f32| if y > 300.0 + 0.37 * x { 70.0 } else { 190.0 };
+        let grain = super::super::heal::noise_plane(0, 0, side as usize, side as usize, 1.0, 5);
+        let image = RgbImage::from_fn(side, side, |x, y| {
+            let v = level(x as f32, y as f32) + 6.0 * grain[(y * side + x) as usize];
+            Rgb([v.round().clamp(0.0, 255.0) as u8; 3])
+        });
+        let inside = |x: u32, y: u32| (x as f32 - 512.0).hypot(y as f32 - 490.0) < 150.0;
+        let mask = GrayImage::from_fn(side, side, |x, y| Luma([if inside(x, y) { 255 } else { 0 }]));
+        let small = image::imageops::resize(&image, m, m, image::imageops::FilterType::Triangle);
+        let soft = image::imageops::blur(&small, 3.0);
+        let input = FillInput {
+            image,
+            mask,
+            others: GrayImage::new(0, 0),
+            rect: [0.0, 0.0, 1.0, 1.0],
+            gains: [1.0; 3],
+        };
+        let hole = hole_cells(&input, m as usize);
+        let out = RgbImage::from_fn(m, m, |x, y| {
+            if hole[(y * m + x) as usize] { *soft.get_pixel(x, y) } else { *small.get_pixel(x, y) }
+        });
+        // How far off its side's level the fill is next to the edge (2 to 10 pixels off).
+        let beside = |rebuild: bool| {
+            let how = Finish { seed: 1, rebuild, ..Finish::default() };
+            let done = finish_fill_with(&input, &out, &how);
+            let (bx, by) =
+                ((done.rect[0] * side as f32).round() as u32, (done.rect[1] * side as f32).round() as u32);
+            let (mut off, mut n) = (0.0f32, 0.0f32);
+            for (px, py, p) in done.picture.enumerate_pixels() {
+                let (x, y) = (bx + px, by + py);
+                let from_edge = (y as f32 - 300.0 - 0.37 * x as f32).abs() / 1.0f32.hypot(0.37);
+                if inside(x, y) && (2.0..10.0).contains(&from_edge) {
+                    off += (f32::from(p[0]) - level(x as f32, y as f32)).abs();
+                    n += 1.0;
+                }
+            }
+            off / n
+        };
+        let (as_drawn, rebuilt) = (beside(false), beside(true));
+        // (Measured: 11.7 rebuilt, 41.0 as drawn; the grain alone is about 5.)
+        assert!(
+            rebuilt < 15.0 && rebuilt < 0.5 * as_drawn,
+            "{rebuilt} off beside the edge ({as_drawn} as drawn)"
+        );
     }
 
     #[test]
