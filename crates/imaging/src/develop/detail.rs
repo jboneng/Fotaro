@@ -18,6 +18,10 @@ pub struct Detail {
     pub sharpen_radius: f32,
     pub sharpen_detail: f32,
     pub sharpen_masking: f32,
+    /// Sharpening leaves the photo's grain and noise alone: only what stands out of them
+    /// is sharpened (see [`NoiseFloor`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sharpen_protect: bool,
     /// Noise reduction, luminance: amount, Detail, Contrast (0..100).
     pub luminance: f32,
     pub luminance_detail: f32,
@@ -37,6 +41,7 @@ impl Default for Detail {
             sharpen_radius: 1.0,
             sharpen_detail: 25.0,
             sharpen_masking: 0.0,
+            sharpen_protect: false,
             luminance: 0.0,
             luminance_detail: 50.0,
             luminance_contrast: 0.0,
@@ -63,7 +68,12 @@ impl Detail {
     pub(super) fn margin(&self, scale: f32) -> usize {
         let sharpen = 3.0 * self.sharpen_radius;
         let color = colour_radius(self) as f32;
-        ((sharpen.max(color).max(3.0) * scale).ceil() as usize) * 2 + 3 * self.grid(scale) + 2
+        // (Masking in a small render looks WIDE around, whatever the scale.)
+        let masking =
+            if self.sharpen_masking > 0.0 && scale < 1.0 { (3.0 * WIDE).ceil() as usize + 2 } else { 0 };
+        // (And telling grain from edges, a pixel.)
+        let masking = masking.max(if self.sharpen_protect { 7 } else { 0 });
+        (((sharpen.max(color).max(3.0) * scale).ceil() as usize) * 2 + 3 * self.grid(scale) + 2).max(masking)
     }
 
     /// The grid a region's filtered area must start on (colour noise reduction works in
@@ -299,8 +309,212 @@ pub(super) fn guided_coeffs(
     rayon::join(|| box_blur_par(&a, w, h, r), || box_blur_par(&b, w, h, r))
 }
 
+/// The difference across two pixels (to either side, and above and below, together) of
+/// the plane `p` (`w × h`), at each pixel.
+fn across(p: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let mut e = vec![0.0f32; w * h];
+    e.par_chunks_mut(w).enumerate().for_each(|(y, out)| {
+        let row = |y: usize| &p[y * w..(y + 1) * w];
+        let (up, here, down) = (row(y.saturating_sub(1)), row(y), row((y + 1).min(h - 1)));
+        for (x, o) in out.iter_mut().enumerate() {
+            let gx = here[(x + 1).min(w - 1)] - here[x.saturating_sub(1)];
+            let gy = down[x] - up[x];
+            *o = (gx * gx + gy * gy).sqrt();
+        }
+    });
+    e
+}
+
+/// How strong an edge is at each pixel of the lightness `l` (`w × h`) for telling it from
+/// grain: [`across`] the lightness blurred a little (a rendered pixel, whatever the
+/// Radius: the floor is measured the same way).
+fn fine_edges(l: &[f32], w: usize, h: usize) -> Vec<f32> {
+    across(&blur(l, w, h, 1.0), w, h)
+}
+
+/// How many levels of lightness the grain is measured at.
+const LEVELS: usize = 10;
+/// Up to this many times the grain's own strength, an edge is grain and not sharpened;
+/// from the second on it is the photo's, and sharpened in full. (Of grain's edges, one
+/// in twenty is stronger than 2.45 times its strength.)
+const GRAIN: [f32; 2] = [2.5, 4.0];
+/// The same for the spread of the edges around a pixel, in times what the photo's
+/// grain mostly stays under (see [`NoiseFloor`]).
+const GRAIN_AROUND: [f32; 2] = [1.15, 1.5];
+/// Patches up to this many times as strong as the calmest are grain too (film grain
+/// differs with the colour it is in, by half again and more); stronger ones have
+/// texture in them.
+const GRAIN_APART: f32 = 2.0;
+
+/// The spread of the edge strengths `e` (`w × h`) around each pixel (5 × 5): texture is
+/// strong all over, grain only here and there.
+fn spread_around(e: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let squares: Vec<f32> = e.iter().map(|e| e * e).collect();
+    box_blur_par(&squares, w, h, 2).iter().map(|v| v.max(0.0).sqrt()).collect()
+}
+
+/// How strong the photo's own grain and noise are, as [`fine_edges`] sees them, at each
+/// level of lightness (grain is stronger in some tones than in others): what sharpening
+/// leaves alone when it is to (`Detail::sharpen_protect`).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct NoiseFloor {
+    /// The grain's strength.
+    by_level: [f32; LEVELS],
+    /// What the spread of the grain's edges around a pixel mostly (nine times in ten)
+    /// stays under: how clumped the grain is says that, and it is measured.
+    around: [f32; LEVELS],
+}
+
+impl NoiseFloor {
+    /// Measured on `patches` of the photo as sharpening gets it (lightness after noise
+    /// reduction; each with its width, height and the part to measure: left, top, width,
+    /// height). In each patch and at each level, the usual strength (the median: the
+    /// grain sets it, a few edges do not). Over the patches: the calmest quarter are
+    /// grain for sure, and so are those up to [`GRAIN_APART`] times as strong; the
+    /// strongest of these is what sharpening is to leave alone.
+    pub(super) fn measure(patches: &[(Vec<f32>, usize, usize, [usize; 4])]) -> NoiseFloor {
+        let mut found: [Vec<(f32, f32)>; LEVELS] = Default::default();
+        for (l, w, h, [x0, y0, pw, ph]) in patches {
+            let e = fine_edges(l, *w, *h);
+            let around = spread_around(&e, *w, *h);
+            let mut at: [(Vec<f32>, Vec<f32>); LEVELS] = Default::default();
+            for y in *y0..y0 + ph {
+                for x in *x0..x0 + pw {
+                    let i = y * w + x;
+                    let k = level(l[i]).0;
+                    at[k].0.push(e[i]);
+                    at[k].1.push(around[i]);
+                }
+            }
+            for (k, (e, around)) in at.iter_mut().enumerate() {
+                if e.len() >= 64 {
+                    let (mid, most) = (e.len() / 2, e.len() * 9 / 10);
+                    found[k].push((
+                        *e.select_nth_unstable_by(mid, f32::total_cmp).1,
+                        *around.select_nth_unstable_by(most, f32::total_cmp).1,
+                    ));
+                }
+            }
+        }
+        let (mut by_level, mut around) = ([f32::NAN; LEVELS], [f32::NAN; LEVELS]);
+        for (k, v) in found.iter_mut().enumerate() {
+            if !v.is_empty() {
+                v.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let calm = v[(v.len() - 1) / 4].0;
+                let grain = v.iter().rev().find(|p| p.0 <= GRAIN_APART * calm).copied().unwrap_or(v[0]);
+                // (The median of what grain alone gives is 1.18 times its strength.)
+                (by_level[k], around[k]) = (grain.0 / 1.177, grain.1);
+            }
+        }
+        // Levels the patches have nothing of: as the nearest that they have.
+        let known: Vec<usize> = (0..LEVELS).filter(|k| by_level[*k].is_finite()).collect();
+        for k in 0..LEVELS {
+            if !by_level[k].is_finite() {
+                let from = known.iter().min_by_key(|j| j.abs_diff(k));
+                (by_level[k], around[k]) = from.map_or((0.0, 0.0), |j| (by_level[*j], around[*j]));
+            }
+        }
+        NoiseFloor { by_level, around }
+    }
+
+    /// How much of the sharpening a pixel at lightness `l` gets (0: what is there is
+    /// grain, 1: all of it), from how strong an edge it has (`e`) and how strong the
+    /// edges around it are together (`around`, see [`spread_around`]).
+    #[inline]
+    fn clear(&self, l: f32, e: f32, around: f32) -> f32 {
+        let (k, t) = level(l);
+        let at = |v: &[f32; LEVELS]| v[k] + t * (v[(k + 1).min(LEVELS - 1)] - v[k]);
+        let step = |range: [f32; 2], floor: f32, v: f32| {
+            let x = ((v - range[0] * floor) / ((range[1] - range[0]) * floor).max(1e-9)).clamp(0.0, 1.0);
+            x * x * (3.0 - 2.0 * x)
+        };
+        step(GRAIN, at(&self.by_level), e).max(step(GRAIN_AROUND, at(&self.around), around))
+    }
+}
+
+/// The level of lightness `l` is at, and how far towards the next.
+#[inline]
+fn level(l: f32) -> (usize, f32) {
+    let at = (l.clamp(0.0, 1.0) * LEVELS as f32 - 0.5).max(0.0);
+    let k = (at as usize).min(LEVELS - 1);
+    (k, at - k as f32)
+}
+
+/// The error function, to about 1e-6 (Abramowitz and Stegun 7.1.26 squared would be less;
+/// this is 7.1.28).
+fn erf(x: f32) -> f32 {
+    let a = x.abs();
+    let p = 1.0
+        + a * (0.070_523_08
+            + a * (0.042_282_01
+                + a * (0.009_270_527 + a * (0.000_152_014_3 + a * (0.000_276_567_2 + a * 0.000_043_063_8)))));
+    let p4 = (p * p) * (p * p);
+    (1.0 - 1.0 / (p4 * p4 * p4 * p4)).copysign(x)
+}
+
+/// How far around a pixel the photo's lightness is blurred to tell an edge from a slope in
+/// a small render (rendered pixels; see [`edge_strength`]).
+const WIDE: f32 = 1.5;
+/// How much making a photo smaller blurs it by itself (rendered pixels).
+const RESIZED: f32 = 0.5;
+
+/// How strong an edge the lightness `l` (`w × h`, rendered at `scale` rendered pixels per
+/// full-size pixel) has at each pixel, as Masking measures it on the full-size photo: the
+/// difference across two pixels of the lightness blurred by `radius` (`blurred`, the
+/// same at this scale).
+///
+/// At full size that is what is computed. A smaller render cannot compute it that way:
+/// an edge there is a pixel wide whatever it was, and dividing its slope by the scale
+/// (which is right for a slope many pixels wide) makes every edge and all the grain
+/// that many times too strong, so the fit view showed a far whiter mask than the 1:1
+/// view. Instead, how wide what is at a pixel really is gets told from how much blurring
+/// weakens it (a step loses most of its slope, a slope none), and from that and its
+/// height, what the full-size photo measures there.
+fn edge_strength(l: &[f32], blurred: &[f32], w: usize, h: usize, radius: f32, scale: f32) -> Vec<f32> {
+    if scale >= 1.0 {
+        let mut e = across(blurred, w, h);
+        e.par_iter_mut().for_each(|v| *v /= scale);
+        return e;
+    }
+    // A step of some height, blurred to a width `a` (its square, in rendered pixels: what
+    // the photo and the resizing did), measures `height × erf(1 / √(2·a))` across two
+    // pixels, and blurred by WIDE more, `height × erf(1 / √(2·(a + WIDE²)))`. The ratio
+    // of the two says `a`; `a` and the height say what the full-size photo measures.
+    let seen = |a: f32| erf(1.0 / (2.0 * a).sqrt());
+    let own = RESIZED * RESIZED * (1.0 - scale * scale);
+    const STEPS: usize = 96;
+    // (ratio, what the full size measures per what is measured here), ever wider.
+    let table: Vec<(f32, f32)> = (0..STEPS)
+        .map(|k| {
+            let a = own * (4000.0f32 / own).powf(k as f32 / (STEPS - 1) as f32);
+            let full = ((a - own).max(0.0) / (scale * scale) + radius * radius).max(1e-4);
+            (seen(a + WIDE * WIDE) / seen(a), seen(full) / seen(a))
+        })
+        .collect();
+    let factor = |ratio: f32| -> f32 {
+        let i = table.partition_point(|(r, _)| *r < ratio);
+        match i {
+            0 => table[0].1,
+            i if i >= STEPS => table[STEPS - 1].1,
+            i => {
+                let ((r0, f0), (r1, f1)) = (table[i - 1], table[i]);
+                f0 + (f1 - f0) * (ratio - r0) / (r1 - r0).max(1e-9)
+            }
+        }
+    };
+    let mut e = across(l, w, h);
+    let wide = across(&blur(l, w, h, WIDE), w, h);
+    e.par_iter_mut().zip(&wide).for_each(|(e, wide)| {
+        if *e > 1e-6 {
+            *e *= factor(wide / *e);
+        }
+    });
+    e
+}
+
 /// Apply Detail to Oklab planes (L, a, b) of a `w × h` image rendered at `scale` rendered
 /// pixels per full-size pixel.
+#[cfg(test)]
 pub(super) fn apply(
     planes: &mut [Vec<f32>; 3],
     w: usize,
@@ -309,6 +523,12 @@ pub(super) fn apply(
     scale: f32,
     view: Option<SharpenView>,
 ) {
+    denoise(planes, w, h, d, scale);
+    sharpen(planes, w, h, d, scale, view, None);
+}
+
+/// Detail's noise reduction (see [`apply`]).
+pub(super) fn denoise(planes: &mut [Vec<f32>; 3], w: usize, h: usize, d: &Detail, scale: f32) {
     let px = |full: f32| (full * scale).max(0.0);
 
     // Colour noise: smooth a and b, guided by lightness so colour edges along real edges
@@ -356,7 +576,20 @@ pub(super) fn apply(
             *v = s + back * (*v - s);
         });
     }
+}
 
+/// Detail's sharpening, or one of its previews, after [`denoise`]. With a `floor`, only
+/// what stands out of the grain it says the photo has is sharpened.
+pub(super) fn sharpen(
+    planes: &mut [Vec<f32>; 3],
+    w: usize,
+    h: usize,
+    d: &Detail,
+    scale: f32,
+    view: Option<SharpenView>,
+    floor: Option<&NoiseFloor>,
+) {
+    let px = |full: f32| (full * scale).max(0.0);
     // Sharpening: unsharp mask on L. Detail limits halos (low Detail: small differences
     // only); Masking keeps it to edges.
     if let Some(SharpenView::Spots(t)) = view {
@@ -377,22 +610,31 @@ pub(super) fn apply(
         let k = 1.5 * d.sharpen_amount / 100.0;
         let limit = 0.02 + 0.3 * (d.sharpen_detail / 100.0).powi(2);
         let t0 = 0.12 * d.sharpen_masking / 100.0;
+        let edges = (t0 > 0.0).then(|| edge_strength(&planes[0], &blurred, w, h, d.sharpen_radius, scale));
+        let grain = floor.map(|f| {
+            let fine = fine_edges(&planes[0], w, h);
+            let around = spread_around(&fine, w, h);
+            (f, fine, around)
+        });
         let row = |y: usize| &blurred[y * w..(y + 1) * w];
         planes[0].par_chunks_mut(w).enumerate().for_each(|(y, line)| {
-            let (up, here, down) = (row(y.saturating_sub(1)), row(y), row((y + 1).min(h - 1)));
+            let here = row(y);
             for (x, v) in line.iter_mut().enumerate() {
                 let diff = *v - here[x];
                 let soft = diff / (1.0 + diff.abs() / limit);
                 // Masking: only where the (slightly blurred) lightness has an edge strong
                 // enough; masking raises the bar.
-                let m = if t0 > 0.0 {
-                    let gx = here[(x + 1).min(w - 1)] - here[x.saturating_sub(1)];
-                    let gy = down[x] - up[x];
-                    let e = (gx * gx + gy * gy).sqrt() / scale.max(0.05);
+                let m = if let Some(edges) = &edges {
+                    let e = edges[y * w + x];
                     let t = ((e - t0) / 0.04).clamp(0.0, 1.0);
                     t * t * (3.0 - 2.0 * t)
                 } else {
                     1.0
+                };
+                // Nor where what is there does not stand out of the photo's grain.
+                let m = match &grain {
+                    Some((floor, fine, around)) => m * floor.clear(*v, fine[y * w + x], around[y * w + x]),
+                    None => m,
                 };
                 *v = match view {
                     // (Spots returned above.)

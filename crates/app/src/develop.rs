@@ -3317,8 +3317,10 @@ impl DevelopState {
     /// follows sooner). Returns how long to wait before asking again, if it's too early.
     pub fn want_region(&mut self, target: RegionTarget, region: Region) -> Option<std::time::Duration> {
         let settle = std::time::Duration::from_millis(match target {
-            RegionTarget::Zoom => 200,
-            RegionTarget::DetailBox => 60,
+            // (While a sharpening preview is held the two show the same thing, and are to
+            // change together.)
+            RegionTarget::Zoom if self.sharpen_view.is_none() => 200,
+            RegionTarget::Zoom | RegionTarget::DetailBox => 60,
         });
         let photo_id = self.photo?;
         let view = self.shown_view(target, region);

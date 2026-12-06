@@ -252,6 +252,7 @@ fn controls() -> Vec<(String, String, &'static str, Option<&'static str>)> {
     let detail = Some("Detail");
     add("detail.picker".into(), "Detail Preview: Pick a Point".into(), DETAIL, detail);
     add("detail.preview".into(), "Detail Preview: Show / Hide".into(), DETAIL, detail);
+    add("detail.protect".into(), "Sharpening: Leave Grain and Noise".into(), DETAIL, detail);
     let transform = Some("Transform");
     for m in Upright::ALL {
         add(format!("transform.upright.{m:?}"), format!("Upright: {}", m.label()), TRANSFORM, transform);

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use super::cache::{GainsKey, WbKey};
 use super::curve::{CurveFns, ToneCurve};
 use super::dehaze::{HazeMap, add_haze};
-use super::detail::{SharpenView, apply as apply_detail, apply_local};
+use super::detail::{Detail, NoiseFloor, SharpenView, apply_local, denoise, sharpen};
 use super::effects::{Effects, Fog, Glow, Grain, Relight, Vignette, VignetteStyle};
 use super::grading::Grading;
 use super::heal::healed;
@@ -1267,6 +1267,198 @@ struct Detailed {
     offset: (usize, usize),
 }
 
+/// The area a `region` of `img` is filtered over by Detail (and Lens Blur): the region
+/// with the margin the filters reach into, starting on their grid.
+fn detail_area(img: &WorkingImage, s: &DevelopSettings, region: Region) -> Region {
+    let scale = render_scale(img);
+    let blur = super::lens_blur::LensBlur::new(&s.effects, scale, img.full_size.0.max(img.full_size.1));
+    let (bm, bg) = blur.map_or((0, 1), |b| (b.margin(), b.grid()));
+    let m = s.detail.margin(scale).max(bm) as u32;
+    let g = {
+        let dg = s.detail.grid(scale).max(1);
+        let gcd = |mut a: usize, mut b: usize| {
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            a
+        };
+        (dg / gcd(dg, bg) * bg) as u32
+    };
+    let (x0, y0) = (region.x.saturating_sub(m) / g * g, region.y.saturating_sub(m) / g * g);
+    Region {
+        x: x0,
+        y: y0,
+        w: (region.x + region.w + m).min(img.width()) - x0,
+        h: (region.y + region.h + m).min(img.height()) - y0,
+    }
+}
+
+/// `area` of `img` developed up to Detail, as Oklab planes. With `keep`, kept until
+/// something before Detail changes, so the Detail sliders (and grain) only redo what
+/// comes after. `None` once `stop` says so.
+fn developed(
+    source: &WorkingImage,
+    img: &WorkingImage,
+    s: &DevelopSettings,
+    area: Region,
+    field: Option<Arc<MaskField>>,
+    keep: bool,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Arc<[Vec<f32>; 3]>> {
+    let scale = render_scale(img);
+    // Lens Blur reads further around a pixel than Detail, on a grid of its own.
+    let blur = super::lens_blur::LensBlur::new(&s.effects, scale, img.full_size.0.max(img.full_size.1));
+    let effects = Effects {
+        grain_amount: 0.0,
+        grain_size: Effects::default().grain_size,
+        grain_roughness: Effects::default().grain_roughness,
+        ..s.effects.clone()
+    };
+    let key = (DevelopSettings { detail: Default::default(), effects, ..s.clone() }, area);
+    let (aw, ah, w) = (area.w as usize, area.h as usize, img.width() as usize);
+    if keep && let Some(planes) = img.render_cache.planes.get(&key) {
+        return Some(planes);
+    }
+    let near = nearness(source, img, s, area);
+    let depth = |r: Region| if r == area { near.clone() } else { nearness(source, img, s, r) };
+    let lights = Lights {
+        depth: &depth,
+        spot: &|r| relight_spot(source, img, s, r),
+        surface: &|r| surface(source, img, s, r),
+    };
+    let prep = Prepared::new(img, s, area, field, &lights);
+    if stop() {
+        return None;
+    }
+    let to_srgb = matrix::to_f32(&matrix::work_to_srgb());
+    let mut planes: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0.0; aw * ah]);
+    let [l, a, b] = &mut planes;
+    let src = img.pixels.as_raw();
+    (l.par_chunks_mut(aw), a.par_chunks_mut(aw), b.par_chunks_mut(aw)).into_par_iter().enumerate().for_each(
+        |(j, (l, a, b))| {
+            let (x0, y) = (area.x as usize, area.y as usize + j);
+            let row = &src[3 * (y * w + x0)..3 * (y * w + x0 + aw)];
+            for (i, p) in row.as_chunks::<3>().0.iter().enumerate() {
+                let lab = srgb_to_oklab(matrix::apply(&to_srgb, prep.pixel(*p, x0 + i, y)));
+                (l[i], a[i], b[i]) = (lab[0], lab[1], lab[2]);
+            }
+        },
+    );
+    if let (Some(blur), Some(near)) = (blur, near) {
+        // In linear light, as a lens blurs.
+        let mut rgb: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0.0; aw * ah]);
+        {
+            let [r, g, b] = &mut rgb;
+            (r.par_iter_mut(), g.par_iter_mut(), b.par_iter_mut()).into_par_iter().enumerate().for_each(
+                |(k, (r, g, b))| {
+                    let v = oklab_to_srgb([planes[0][k], planes[1][k], planes[2][k]]);
+                    (*r, *g, *b) = (v[0].max(0.0), v[1].max(0.0), v[2].max(0.0));
+                },
+            );
+        }
+        super::perf::mark("lens blur: to linear");
+        let (ax, ay) = (area.x as usize, area.y as usize);
+        blur.apply(&mut rgb, aw, ah, &|x, y| 1.0 - near.at(ax + x, ay + y)[0]);
+        {
+            let [l, a, b] = &mut planes;
+            (l.par_iter_mut(), a.par_iter_mut(), b.par_iter_mut()).into_par_iter().enumerate().for_each(
+                |(k, (l, a, b))| {
+                    let lab = srgb_to_oklab([rgb[0][k], rgb[1][k], rgb[2][k]]);
+                    (*l, *a, *b) = (lab[0], lab[1], lab[2]);
+                },
+            );
+        }
+        super::perf::mark("lens blur");
+    }
+    let planes = Arc::new(planes);
+    if keep {
+        img.render_cache.planes.put(key, planes.clone());
+    }
+    Some(planes)
+}
+
+/// Across and down, how many patches of the photo its grain is measured on, and their
+/// side in rendered pixels.
+const FLOOR_PATCHES: (u32, u32) = (6, 4);
+const FLOOR_PATCH: u32 = 64;
+
+/// How strong the grain and noise of `img` are where sharpening gets it (developed as `s`
+/// says, after noise reduction), for sharpening to leave them alone. Measured on patches
+/// spread over the whole image, whatever part is being rendered: every part of a photo,
+/// and its export, is sharpened against the same floor. Kept until something it depends
+/// on changes (the Sharpening sliders do not). `None` once `stop` says so.
+///
+/// `whole`: the whole image's lightness after noise reduction, when the render at hand
+/// has it (the patches are then cut from it instead of being developed one by one).
+fn noise_floor(
+    source: &WorkingImage,
+    img: &WorkingImage,
+    s: &DevelopSettings,
+    whole: Option<&[f32]>,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Arc<NoiseFloor>> {
+    let plain = Detail::default();
+    let detail = Detail {
+        sharpen_amount: plain.sharpen_amount,
+        sharpen_radius: plain.sharpen_radius,
+        sharpen_detail: plain.sharpen_detail,
+        sharpen_masking: plain.sharpen_masking,
+        ..s.detail.clone()
+    };
+    let effects = Effects {
+        grain_amount: 0.0,
+        grain_size: Effects::default().grain_size,
+        grain_roughness: Effects::default().grain_roughness,
+        ..s.effects.clone()
+    };
+    let key = DevelopSettings { detail, effects, ..s.clone() };
+    if let Some(floor) = img.render_cache.noise_floor.get(&key) {
+        return Some(floor);
+    }
+    let scale = render_scale(img);
+    let (w, h) = (img.width(), img.height());
+    let side = FLOOR_PATCH.min(w).min(h);
+    let (nx, ny) = (FLOOR_PATCHES.0.min(w / side).max(1), FLOOR_PATCHES.1.min(h / side).max(1));
+    let mut patches = Vec::new();
+    for j in 0..ny {
+        for i in 0..nx {
+            // In the middle of its share of the image.
+            let part = Region {
+                x: ((2 * i + 1) * w / (2 * nx)).saturating_sub(side / 2).min(w - side),
+                y: ((2 * j + 1) * h / (2 * ny)).saturating_sub(side / 2).min(h - side),
+                w: side,
+                h: side,
+            };
+            let area = detail_area(img, &key, part);
+            let l = match whole {
+                Some(all) => {
+                    let (aw, iw) = (area.w as usize, w as usize);
+                    (area.y as usize..(area.y + area.h) as usize)
+                        .flat_map(|y| {
+                            all[y * iw + area.x as usize..y * iw + area.x as usize + aw].iter().copied()
+                        })
+                        .collect()
+                }
+                None => {
+                    let field = MaskField::build(source, img, &s.masks, area);
+                    let mut planes =
+                        <[Vec<f32>; 3]>::clone(&*developed(source, img, &key, area, field, false, stop)?);
+                    denoise(&mut planes, area.w as usize, area.h as usize, &key.detail, scale);
+                    let [l, ..] = planes;
+                    l
+                }
+            };
+            let inner =
+                [(part.x - area.x) as usize, (part.y - area.y) as usize, side as usize, side as usize];
+            patches.push((l, area.w as usize, area.h as usize, inner));
+        }
+    }
+    let floor = Arc::new(NoiseFloor::measure(&patches));
+    img.render_cache.noise_floor.put(key, floor.clone());
+    super::perf::mark("noise floor");
+    Some(floor)
+}
+
 impl Detailed {
     fn render(
         source: &WorkingImage,
@@ -1278,110 +1470,31 @@ impl Detailed {
     ) -> Option<Detailed> {
         // Rendered pixels per full-size pixel: the filters' radii are in full-size pixels.
         let scale = render_scale(img);
-        // Lens Blur reads further around a pixel than Detail, on a grid of its own.
-        let blur = super::lens_blur::LensBlur::new(&s.effects, scale, img.full_size.0.max(img.full_size.1));
-        let (bm, bg) = blur.map_or((0, 1), |b| (b.margin(), b.grid()));
-        let m = s.detail.margin(scale).max(bm) as u32;
-        let g = {
-            let dg = s.detail.grid(scale).max(1);
-            let gcd = |mut a: usize, mut b: usize| {
-                while b != 0 {
-                    (a, b) = (b, a % b);
-                }
-                a
-            };
-            (dg / gcd(dg, bg) * bg) as u32
-        };
-        let (x0, y0) = (region.x.saturating_sub(m) / g * g, region.y.saturating_sub(m) / g * g);
-        let area = Region {
-            x: x0,
-            y: y0,
-            w: (region.x + region.w + m).min(img.width()) - x0,
-            h: (region.y + region.h + m).min(img.height()) - y0,
-        };
+        let sharpens =
+            s.detail.sharpen_amount > 0.0 || matches!(view, Some(v) if !matches!(v, SharpenView::Spots(_)));
+        let area = detail_area(img, s, region);
+        let (x0, y0) = (area.x, area.y);
         let field = MaskField::build(source, img, &s.masks, area);
         super::perf::mark("mask field");
         if stop() {
             return None;
         }
-        // The area developed up to Detail: kept until something before Detail changes, so
-        // the Detail sliders (and grain) only redo what comes after.
-        let effects = Effects {
-            grain_amount: 0.0,
-            grain_size: Effects::default().grain_size,
-            grain_roughness: Effects::default().grain_roughness,
-            ..s.effects.clone()
-        };
-        let key = (DevelopSettings { detail: Default::default(), effects, ..s.clone() }, area);
-        let (aw, ah, w) = (area.w as usize, area.h as usize, img.width() as usize);
-        let developed = match img.render_cache.planes.get(&key) {
-            Some(planes) => planes,
-            None => {
-                let near = nearness(source, img, s, area);
-                let depth = |r: Region| if r == area { near.clone() } else { nearness(source, img, s, r) };
-                let lights = Lights {
-                    depth: &depth,
-                    spot: &|r| relight_spot(source, img, s, r),
-                    surface: &|r| surface(source, img, s, r),
-                };
-                let prep = Prepared::new(img, s, area, field.clone(), &lights);
-                if stop() {
-                    return None;
-                }
-                let to_srgb = matrix::to_f32(&matrix::work_to_srgb());
-                let mut planes: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0.0; aw * ah]);
-                let [l, a, b] = &mut planes;
-                let src = img.pixels.as_raw();
-                (l.par_chunks_mut(aw), a.par_chunks_mut(aw), b.par_chunks_mut(aw))
-                    .into_par_iter()
-                    .enumerate()
-                    .for_each(|(j, (l, a, b))| {
-                        let (x0, y) = (area.x as usize, area.y as usize + j);
-                        let row = &src[3 * (y * w + x0)..3 * (y * w + x0 + aw)];
-                        for (i, p) in row.as_chunks::<3>().0.iter().enumerate() {
-                            let lab = srgb_to_oklab(matrix::apply(&to_srgb, prep.pixel(*p, x0 + i, y)));
-                            (l[i], a[i], b[i]) = (lab[0], lab[1], lab[2]);
-                        }
-                    });
-                if let (Some(blur), Some(near)) = (blur, near) {
-                    // In linear light, as a lens blurs.
-                    let mut rgb: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0.0; aw * ah]);
-                    {
-                        let [r, g, b] = &mut rgb;
-                        (r.par_iter_mut(), g.par_iter_mut(), b.par_iter_mut())
-                            .into_par_iter()
-                            .enumerate()
-                            .for_each(|(k, (r, g, b))| {
-                                let v = oklab_to_srgb([planes[0][k], planes[1][k], planes[2][k]]);
-                                (*r, *g, *b) = (v[0].max(0.0), v[1].max(0.0), v[2].max(0.0));
-                            });
-                    }
-                    super::perf::mark("lens blur: to linear");
-                    let (ax, ay) = (area.x as usize, area.y as usize);
-                    blur.apply(&mut rgb, aw, ah, &|x, y| 1.0 - near.at(ax + x, ay + y)[0]);
-                    {
-                        let [l, a, b] = &mut planes;
-                        (l.par_iter_mut(), a.par_iter_mut(), b.par_iter_mut())
-                            .into_par_iter()
-                            .enumerate()
-                            .for_each(|(k, (l, a, b))| {
-                                let lab = srgb_to_oklab([rgb[0][k], rgb[1][k], rgb[2][k]]);
-                                (*l, *a, *b) = (lab[0], lab[1], lab[2]);
-                            });
-                    }
-                    super::perf::mark("lens blur");
-                }
-                let planes = Arc::new(planes);
-                img.render_cache.planes.put(key, planes.clone());
-                planes
-            }
-        };
+        let (aw, ah) = (area.w as usize, area.h as usize);
+        let developed = developed(source, img, s, area, field.clone(), true, stop)?;
         super::perf::mark("pixels to Oklab");
         if stop() {
             return None;
         }
         let mut planes = <[Vec<f32>; 3]>::clone(&developed);
-        apply_detail(&mut planes, area.w as usize, area.h as usize, &s.detail, scale, view);
+        denoise(&mut planes, aw, ah, &s.detail, scale);
+        // The photo's grain, when sharpening is to leave it alone.
+        let floor = if s.detail.sharpen_protect && sharpens {
+            let all = (area == Region::whole(img)).then_some(planes[0].as_slice());
+            Some(noise_floor(source, img, s, all, stop)?)
+        } else {
+            None
+        };
+        sharpen(&mut planes, aw, ah, &s.detail, scale, view, floor.as_deref());
         super::perf::mark("detail");
         // Masks' Sharpness and Noise, after the global Detail (not in its previews).
         let locals = field.filter(|_| view.is_none()).map(|f| Locals::new(f, &s.masks));

@@ -100,6 +100,9 @@ pub(super) struct RenderCache {
     /// The area developed up to Detail, as Oklab planes: the settings without Detail (and
     /// grain, which comes after), and the area.
     pub planes: Slot<(DevelopSettings, Region), [Vec<f32>; 3]>,
+    /// How strong the photo's grain is where sharpening gets it: the settings without
+    /// Sharpening (and grain).
+    pub noise_floor: Slot<DevelopSettings, super::detail::NoiseFloor>,
 }
 
 impl std::fmt::Debug for RenderCache {

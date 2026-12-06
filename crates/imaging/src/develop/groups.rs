@@ -150,6 +150,7 @@ fn copy_group(f: &DevelopSettings, t: &mut DevelopSettings, g: SettingsGroup) {
             let (d, s) = (&mut t.detail, &f.detail);
             (d.sharpen_amount, d.sharpen_radius) = (s.sharpen_amount, s.sharpen_radius);
             (d.sharpen_detail, d.sharpen_masking) = (s.sharpen_detail, s.sharpen_masking);
+            d.sharpen_protect = s.sharpen_protect;
         }
         G::NoiseReduction => {
             let (d, s) = (&mut t.detail, &f.detail);
@@ -303,6 +304,7 @@ pub(super) fn every_field_changed() -> DevelopSettings {
             sharpen_radius: 1.5,
             sharpen_detail: 30.0,
             sharpen_masking: 10.0,
+            sharpen_protect: true,
             luminance: 20.0,
             luminance_detail: 40.0,
             luminance_contrast: 10.0,

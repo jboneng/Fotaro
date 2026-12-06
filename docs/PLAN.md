@@ -612,6 +612,20 @@ All nine steps of the Basic panel plan are done.
       greyscale preview in the view and the box: Amount the sharpened image, Radius and
       Detail the edges being enhanced on grey, Masking the mask (white where sharpening
       applies). The histogram keeps the photo's.
+- [x] The Masking preview is the same mask in the view and in the box: a render smaller
+      than the photo tells how wide an edge really is from how much blurring weakens it,
+      and from that what the full-size photo measures there (it used to divide the slope by
+      the scale, which made the fit view's mask far whiter: 75% white against 3% on a
+      grainy test photo at Masking 30; now within 1 to 5%). What is finer than a pixel of
+      the view cannot show at fit. While a preview is held, the zoomed view follows as
+      soon as the box does.
+- [x] Sharpening: Leave Grain and Noise (checkbox, off by default). How strong the
+      photo's own grain is, per level of lightness, is measured on 24 patches spread over
+      the image (after noise reduction; kept while the Sharpening sliders move), and only
+      what stands out of it is sharpened: an edge 2.5 to 4 times as strong, or texture all
+      around a pixel. Every part of a photo and its export use the same measurement. Alt
+      on Masking shows what is left out. Cost on a 1536 px view: a Sharpening slider 9 →
+      14 ms, another slider 21 → 31 ms.
 
 ## Develop: Transform
 - [x] Stage 1, Manual Transform: Vertical and Horizontal (keystone: the photo is turned

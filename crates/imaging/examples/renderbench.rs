@@ -117,6 +117,19 @@ fn main() {
     scenario("saturation", &img, &base, &with(&|s| s.saturation = 20.0));
     scenario("temp", &img, &base, &with(&|s| s.temp += if raw { 300.0 } else { 10.0 }));
     scenario("sharpen amount", &img, &base, &with(&|s| s.detail.sharpen_amount = 70.0));
+    // Leaving the grain alone: its strength is kept while Sharpening changes, and measured
+    // again when something before it does.
+    let leave = with(&|s| s.detail.sharpen_protect = true);
+    scenario(
+        "sharpen amount, leaving grain",
+        &img,
+        &leave,
+        &DevelopSettings {
+            detail: imaging::develop::Detail { sharpen_amount: 70.0, ..leave.detail.clone() },
+            ..leave.clone()
+        },
+    );
+    scenario("exposure, leaving grain", &img, &leave, &DevelopSettings { exposure: 0.6, ..leave.clone() });
     scenario(
         "luminance noise",
         &img,

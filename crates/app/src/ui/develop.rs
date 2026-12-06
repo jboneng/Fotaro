@@ -1846,6 +1846,19 @@ fn detail_panel(app: &mut FotaroApp, ui: &mut egui::Ui) {
                 preview = SharpenView::for_param(*p);
             }
         }
+        if title == "Sharpening" {
+            let mut protect = st.detail.sharpen_protect;
+            let tip = "Sharpen only what stands out of the photo's own film grain or noise: how \n                       strong that is gets measured in the photo. Hold Alt on Masking to see \n                       what is left out";
+            if ui
+                .checkbox(&mut protect, "Leave Grain and Noise")
+                .on_hover_text(tip)
+                .hot_flip("develop.detail.protect", &mut protect)
+                .changed()
+            {
+                st.detail.sharpen_protect = protect;
+                done = Some(None);
+            }
+        }
     }
     // LrC uses Alt; Shift works too (Alt is easy to hit as AltGr on some keyboards).
     let modifier = ui.input(|i| i.modifiers.alt || i.modifiers.shift);

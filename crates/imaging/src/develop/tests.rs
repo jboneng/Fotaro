@@ -554,6 +554,165 @@ fn sharpening_previews_are_grey_and_show_the_mask() {
     assert_eq!(normal, render_srgb8(&w, &st));
 }
 
+/// A grainy photo with edges of several contrasts, a soft slope and fine texture, as the
+/// file at `full` size and as the proxies the view renders (`small` on the long side).
+fn grainy_scene(sizes: &[Option<u32>]) -> Vec<WorkingImage> {
+    let (w, h) = (1600u32, 1200u32);
+    let grain = super::heal::noise_plane(0, 0, w as usize, h as usize, 1.0, 7);
+    let img: RgbImage = ImageBuffer::from_fn(w, h, |x, y| {
+        let level = match x {
+            // Bars: edges 20, 60 and 150 apart.
+            0..400 => {
+                110.0 + if (x / 50) % 2 == 0 { 0.0 } else { [20.0, 60.0, 150.0][(y / 400) as usize] } / 1.5
+            }
+            // A soft slope.
+            400..800 => 60.0 + 120.0 * (x - 400) as f32 / 400.0,
+            // Fine texture (3 px squares, 60 apart), and below it nothing but grain.
+            800..1200 if y < 600 => 120.0 + if ((x / 3) + (y / 3)) % 2 == 0 { 30.0 } else { -30.0 },
+            _ => 120.0,
+        };
+        let v = (level + 6.0 * grain[(y * w + x) as usize]).round().clamp(0.0, 255.0) as u8;
+        Rgb([v, v, v])
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("in.png");
+    img.save(&path).unwrap();
+    sizes.iter().map(|s| WorkingImage::load(&path, crate::SourceKind::Image, *s).unwrap().0).collect()
+}
+
+#[test]
+fn the_masking_preview_is_the_same_at_every_scale() {
+    let imgs = grainy_scene(&[None, Some(400), Some(200)]);
+    // (Measured apart: 0.01 to 0.055. Before a small render told how wide an edge is, with
+    // its slope simply divided by the scale: 0.72 at Masking 30, the small mask 75% white
+    // where the full-size one is 3%.)
+    for masking in [10.0, 30.0, 60.0, 90.0] {
+        let st = DevelopSettings {
+            detail: Detail { sharpen_amount: 60.0, sharpen_masking: masking, ..Detail::default() },
+            ..Default::default()
+        };
+        let mask =
+            |w: &WorkingImage| render_region_srgb8_view(w, &st, Region::whole(w), Some(SharpenView::Mask));
+        let full = mask(&imgs[0]);
+        for small in &imgs[1..] {
+            let got = mask(small);
+            // The 1:1 mask as it looks at this size: averaged down.
+            let k = full.width() / got.width();
+            // Compared by blocks of 10 pixels: grain speckles a mask, and no speckle of
+            // one size lies where another size has it.
+            let (bw, bh) = ((got.width() / 10) as usize, (got.height() / 10) as usize);
+            let mut blocks = vec![[0.0f64; 2]; bw * bh];
+            let mut white = [0.0f64; 2];
+            for (x, y, p) in got.enumerate_pixels() {
+                let mut sum = 0.0f64;
+                for j in 0..k {
+                    for i in 0..k {
+                        sum += f64::from(full.get_pixel(x * k + i, y * k + j)[0]);
+                    }
+                }
+                let want = sum / f64::from(k * k);
+                white[0] += want;
+                white[1] += f64::from(p[0]);
+                let (bx, by) = ((x / 10) as usize, (y / 10) as usize);
+                if bx < bw && by < bh {
+                    blocks[by * bw + bx][0] += want / 100.0;
+                    blocks[by * bw + bx][1] += f64::from(p[0]) / 100.0;
+                }
+            }
+            // Not the fine texture: squares of 3 pixels are all gone at a quarter of the
+            // size, and nothing in the small render says they were there (the full-size
+            // mask is white there, the small one black).
+            let texture = |i: usize| (i % bw) * 4 / bw == 2 && (i / bw) * 2 < bh;
+            let rest: Vec<&[f64; 2]> =
+                blocks.iter().enumerate().filter(|(i, _)| !texture(*i)).map(|(_, b)| b).collect();
+            let off = rest.iter().map(|b| (b[0] - b[1]).abs()).sum::<f64>() / rest.len() as f64
+                * f64::from(got.width() * got.height());
+            let n = f64::from(got.width() * got.height()) * 255.0;
+            eprintln!(
+                "masking {masking} at 1/{k}: {:.3} apart (white: {:.3} at 1:1, {:.3} here)",
+                off / n,
+                white[0] / n,
+                white[1] / n
+            );
+            assert!(off / n < 0.06, "masking {masking} at 1/{k}: {:.3} apart", off / n);
+        }
+    }
+}
+
+#[test]
+fn sharpening_can_leave_the_grain_alone() {
+    let imgs = grainy_scene(&[None, Some(400)]);
+    let full = &imgs[0];
+    let with = |amount: f32, protect: bool| DevelopSettings {
+        detail: Detail { sharpen_amount: amount, sharpen_protect: protect, ..Detail::default() },
+        ..Default::default()
+    };
+    let (plain, sharp, kept) = (
+        render_srgb8(full, &with(0.0, false)),
+        render_srgb8(full, &with(100.0, false)),
+        render_srgb8(full, &with(100.0, true)),
+    );
+    // How much sharpening changed a part, on average.
+    let changed = |a: &RgbImage, xs: std::ops::Range<u32>, ys: std::ops::Range<u32>| {
+        let (mut sum, mut n) = (0.0f64, 0.0f64);
+        for y in ys {
+            for x in xs.clone() {
+                sum += f64::from(a.get_pixel(x, y)[0].abs_diff(plain.get_pixel(x, y)[0]));
+                n += 1.0;
+            }
+        }
+        sum / n
+    };
+    // Nothing but grain (the right quarter): sharpened like everything else without the
+    // option, hardly at all with it.
+    let grain = (changed(&sharp, 1250..1550, 100..1100), changed(&kept, 1250..1550, 100..1100));
+    // Along the strongest bars' edges (150 apart, every 50 pixels) and in the fine
+    // texture (60 apart, grain of 6 over it): sharpened as before.
+    let edge =
+        |a: &RgbImage| (1..8).map(|k| changed(a, 50 * k - 2..50 * k + 2, 850..1150)).sum::<f64>() / 7.0;
+    let edges = (edge(&sharp), edge(&kept));
+    let texture = (changed(&sharp, 850..1150, 50..550), changed(&kept, 850..1150, 50..550));
+    eprintln!("grain {grain:.2?} edges {edges:.2?} texture {texture:.2?}");
+    assert!(grain.0 > 2.0 && grain.1 < 0.15 * grain.0, "grain: {grain:.2?}");
+    assert!(edges.1 > 0.9 * edges.0, "edges: {edges:.2?}");
+    assert!(texture.1 > 0.8 * texture.0, "texture: {texture:.2?}");
+
+    // The mask shows it: black in the grain, white on the edges, at full size and small.
+    for img in &imgs {
+        let k = img.width() as f32 / 1600.0;
+        let at = |v: u32| (v as f32 * k) as u32;
+        let mask =
+            render_region_srgb8_view(img, &with(100.0, true), Region::whole(img), Some(SharpenView::Mask));
+        let mean = |xs: std::ops::Range<u32>, ys: std::ops::Range<u32>| {
+            let (mut sum, mut n) = (0.0f64, 0.0f64);
+            for y in at(ys.start)..at(ys.end) {
+                for x in at(xs.start)..at(xs.end) {
+                    sum += f64::from(mask.get_pixel(x, y)[0]) / 255.0;
+                    n += 1.0;
+                }
+            }
+            sum / n
+        };
+        let (grain, edge) = (mean(1250..1550, 100..1100), mean(248..252, 850..1150));
+        eprintln!("mask at {k}: grain {grain:.3} edge {edge:.3}");
+        assert!(grain < 0.05 && edge > 0.8, "at {k}: grain {grain:.3}, edge {edge:.3}");
+    }
+
+    // A part renders like the same part of the whole.
+    let part = render_region_srgb8(full, &with(100.0, true), Region { x: 700, y: 500, w: 300, h: 200 });
+    for y in 0..200 {
+        for x in 0..300 {
+            let (a, b) = (part.get_pixel(x, y), kept.get_pixel(x + 700, y + 500));
+            assert!(a[0].abs_diff(b[0]) <= 1, "({x}, {y}): {a:?} vs {b:?}");
+        }
+    }
+    // And the history says what was done.
+    assert_eq!(
+        with(100.0, true).describe_change(&with(100.0, false), false),
+        "Sharpening: Leave Grain and Noise On"
+    );
+}
+
 #[test]
 fn transform_moves_pixels_fills_white_and_regions_still_match() {
     // A dark frame with a bright square in the middle.

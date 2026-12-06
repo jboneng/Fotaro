@@ -536,6 +536,9 @@ impl DevelopSettings {
             for p in DetailParam::SHARPENING.into_iter().chain(DetailParam::NOISE) {
                 eat(p.get(&self.detail).to_bits());
             }
+            if self.detail.sharpen_protect {
+                eat(0x6a_a1);
+            }
         }
         if let Some(d) = &self.dust {
             eat(0xd5_57);
@@ -712,6 +715,10 @@ impl DevelopSettings {
                     let s = Slider::Detail(*p);
                     format!("{}: {} {}", p.group(), p.label(), s.format(s.get(self), kelvin))
                 }
+                [] if self.detail.sharpen_protect != old.detail.sharpen_protect => format!(
+                    "Sharpening: Leave Grain and Noise {}",
+                    if self.detail.sharpen_protect { "On" } else { "Off" }
+                ),
                 _ => "Detail".into(),
             };
         }
