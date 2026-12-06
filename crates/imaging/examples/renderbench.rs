@@ -130,6 +130,16 @@ fn main() {
         },
     );
     scenario("exposure, leaving grain", &img, &leave, &DevelopSettings { exposure: 0.6, ..leave.clone() });
+    // Grain Reduction: the grain's strength at each size is kept while its sliders move, and
+    // measured again when something before Detail changes.
+    let reduced = with(&|s| s.detail.grain = 40.0);
+    scenario("grain reduction", &img, &reduced, &with(&|s| s.detail.grain = 70.0));
+    scenario(
+        "exposure, reducing grain",
+        &img,
+        &reduced,
+        &DevelopSettings { exposure: 0.6, ..reduced.clone() },
+    );
     scenario(
         "luminance noise",
         &img,

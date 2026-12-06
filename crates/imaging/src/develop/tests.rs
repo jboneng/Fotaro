@@ -714,6 +714,73 @@ fn sharpening_can_leave_the_grain_alone() {
 }
 
 #[test]
+fn grain_reduction_takes_out_the_grain_and_leaves_the_photo() {
+    let imgs = grainy_scene(&[None]);
+    let full = &imgs[0];
+    let with = |grain: f32, grain_size: f32| DevelopSettings {
+        detail: Detail { grain, grain_size, ..Detail::default() },
+        ..Default::default()
+    };
+    let (plain, half, all) = (
+        render_srgb8(full, &with(0.0, 50.0)),
+        render_srgb8(full, &with(50.0, 50.0)),
+        render_srgb8(full, &with(100.0, 50.0)),
+    );
+    // How far a part's pixels spread around their mean.
+    let spread = |a: &RgbImage, xs: std::ops::Range<u32>, ys: std::ops::Range<u32>| {
+        let (mut sum, mut sq, mut n) = (0.0f64, 0.0f64, 0.0f64);
+        for y in ys {
+            for x in xs.clone() {
+                let v = f64::from(a.get_pixel(x, y)[0]);
+                sum += v;
+                sq += v * v;
+                n += 1.0;
+            }
+        }
+        (sq / n - (sum / n).powi(2)).max(0.0).sqrt()
+    };
+    // Nothing but grain (the right quarter): less of it the further the slider goes.
+    let grain = [&plain, &half, &all].map(|a| spread(a, 1250..1550, 100..1100));
+    // The strongest bars (150 apart, every 50 pixels): how high the step is two pixels
+    // either side of an edge.
+    let step = |a: &RgbImage| {
+        let (mut sum, mut n) = (0.0f64, 0.0f64);
+        for k in 1..8u32 {
+            for y in 850..1150 {
+                sum += f64::from(a.get_pixel(50 * k - 3, y)[0].abs_diff(a.get_pixel(50 * k + 2, y)[0]));
+                n += 1.0;
+            }
+        }
+        sum / n
+    };
+    let steps = [&plain, &half, &all].map(step);
+    // The fine texture (3 pixel squares 60 apart, under the grain).
+    let texture = [&plain, &half, &all].map(|a| spread(a, 850..1150, 50..550));
+    eprintln!("grain {grain:.2?} steps {steps:.2?} texture {texture:.2?}");
+    // (Measured: grain 5.98, 3.91, 2.23; steps 100.1, 99.9, 99.8; texture 30.6, 29.2, 27.9.)
+    assert!(grain[1] < 0.75 * grain[0] && grain[2] < 0.45 * grain[0], "grain: {grain:.2?}");
+    // With Size up, its larger clumps go too.
+    let large = spread(&render_srgb8(full, &with(100.0, 100.0)), 1250..1550, 100..1100);
+    eprintln!("large {large:.2}");
+    assert!(large < 0.8 * grain[2], "size: {large:.2} vs {:.2}", grain[2]);
+    assert!(steps[2] > 0.95 * steps[0], "steps: {steps:.2?}");
+    assert!(texture[2] > 0.85 * texture[0], "texture: {texture:.2?}");
+
+    // Size alone does nothing: it says which grain the amount takes out.
+    assert_eq!(render_srgb8(full, &with(0.0, 90.0)).as_raw(), plain.as_raw());
+    // A part renders like the same part of the whole.
+    let part = render_region_srgb8(full, &with(100.0, 50.0), Region { x: 700, y: 500, w: 300, h: 200 });
+    for y in 0..200 {
+        for x in 0..300 {
+            let (a, b) = (part.get_pixel(x, y), all.get_pixel(x + 700, y + 500));
+            assert!(a[0].abs_diff(b[0]) <= 1, "({x}, {y}): {a:?} vs {b:?}");
+        }
+    }
+    // And the history says what was done.
+    assert_eq!(with(40.0, 50.0).describe_change(&with(0.0, 50.0), false), "Grain Reduction: Amount 40");
+}
+
+#[test]
 fn transform_moves_pixels_fills_white_and_regions_still_match() {
     // A dark frame with a bright square in the middle.
     let img: RgbImage = ImageBuffer::from_fn(120, 80, |x, y| {

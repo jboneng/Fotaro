@@ -157,6 +157,7 @@ fn copy_group(f: &DevelopSettings, t: &mut DevelopSettings, g: SettingsGroup) {
             (d.luminance, d.luminance_detail, d.luminance_contrast) =
                 (s.luminance, s.luminance_detail, s.luminance_contrast);
             (d.color, d.color_detail, d.color_smoothness) = (s.color, s.color_detail, s.color_smoothness);
+            (d.grain, d.grain_size) = (s.grain, s.grain_size);
         }
         G::Vignette => {
             let (e, s) = (&mut t.effects, &f.effects);
@@ -311,6 +312,8 @@ pub(super) fn every_field_changed() -> DevelopSettings {
             color: 30.0,
             color_detail: 40.0,
             color_smoothness: 60.0,
+            grain: 30.0,
+            grain_size: 70.0,
         },
         effects: Effects {
             vignette_style: VignetteStyle::PaintOverlay,

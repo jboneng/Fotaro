@@ -1813,16 +1813,21 @@ fn detail_panel(app: &mut FotaroApp, ui: &mut egui::Ui) {
     let mut st = d.settings.clone();
     let mut done: Option<Option<String>> = None;
     let mut preview = None;
-    let groups: [(&str, &[DetailParam]); 2] =
-        [("Sharpening", &DetailParam::SHARPENING), ("Noise Reduction", &DetailParam::NOISE)];
+    let groups: [(&str, &[DetailParam]); 3] = [
+        ("Sharpening", &DetailParam::SHARPENING),
+        ("Noise Reduction", &DetailParam::NOISE),
+        ("Grain Reduction", &DetailParam::GRAIN),
+    ];
     for (title, params) in groups {
         sub_header(ui, title, |_| {});
         for p in params {
             // Like LrC, a noise reduction's Detail / Contrast / Smoothness only matter
             // while its amount is above 0.
+            // (So with Grain Reduction's Size: which sizes of grain its Amount takes out.)
             let enabled = match p {
                 DetailParam::LuminanceDetail | DetailParam::LuminanceContrast => st.detail.luminance > 0.0,
                 DetailParam::ColorDetail | DetailParam::ColorSmoothness => st.detail.color > 0.0,
+                DetailParam::GrainReductionSize => st.detail.grain > 0.0,
                 _ => true,
             };
             let slider = Slider::Detail(*p);

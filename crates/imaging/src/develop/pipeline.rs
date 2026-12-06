@@ -16,7 +16,7 @@ use std::sync::Arc;
 use super::cache::{GainsKey, WbKey};
 use super::curve::{CurveFns, ToneCurve};
 use super::dehaze::{HazeMap, add_haze};
-use super::detail::{Detail, NoiseFloor, SharpenView, apply_local, denoise, sharpen};
+use super::detail::{Detail, GrainBands, NoiseFloor, SharpenView, apply_local, denoise, sharpen};
 use super::effects::{Effects, Fog, Glow, Grain, Relight, Vignette, VignetteStyle};
 use super::grading::Grading;
 use super::heal::healed;
@@ -1382,40 +1382,28 @@ fn developed(
 const FLOOR_PATCHES: (u32, u32) = (6, 4);
 const FLOOR_PATCH: u32 = 64;
 
-/// How strong the grain and noise of `img` are where sharpening gets it (developed as `s`
-/// says, after noise reduction), for sharpening to leave them alone. Measured on patches
-/// spread over the whole image, whatever part is being rendered: every part of a photo,
-/// and its export, is sharpened against the same floor. Kept until something it depends
-/// on changes (the Sharpening sliders do not). `None` once `stop` says so.
+/// What is done to a patch (its planes, width and height) once it is developed.
+type After<'a> = &'a dyn Fn(&mut [Vec<f32>; 3], usize, usize);
+
+/// A patch of an image's lightness: the values, its width and height, and the part of
+/// it to measure (left, top, width, height; the rest is what filters reach into).
+type Patch = (Vec<f32>, usize, usize, [usize; 4]);
+
+/// Patches of `img`'s lightness, spread over the whole image whatever part is being
+/// rendered (so that every part of a photo, and its export, is measured alike), each
+/// developed as `s` says up to Detail and then put through `after`. `None` once `stop`
+/// says so.
 ///
-/// `whole`: the whole image's lightness after noise reduction, when the render at hand
+/// `whole`: the whole image's lightness as `after` leaves it, when the render at hand
 /// has it (the patches are then cut from it instead of being developed one by one).
-fn noise_floor(
+fn patches(
     source: &WorkingImage,
     img: &WorkingImage,
     s: &DevelopSettings,
     whole: Option<&[f32]>,
+    after: After<'_>,
     stop: &(dyn Fn() -> bool + Sync),
-) -> Option<Arc<NoiseFloor>> {
-    let plain = Detail::default();
-    let detail = Detail {
-        sharpen_amount: plain.sharpen_amount,
-        sharpen_radius: plain.sharpen_radius,
-        sharpen_detail: plain.sharpen_detail,
-        sharpen_masking: plain.sharpen_masking,
-        ..s.detail.clone()
-    };
-    let effects = Effects {
-        grain_amount: 0.0,
-        grain_size: Effects::default().grain_size,
-        grain_roughness: Effects::default().grain_roughness,
-        ..s.effects.clone()
-    };
-    let key = DevelopSettings { detail, effects, ..s.clone() };
-    if let Some(floor) = img.render_cache.noise_floor.get(&key) {
-        return Some(floor);
-    }
-    let scale = render_scale(img);
+) -> Option<Vec<Patch>> {
     let (w, h) = (img.width(), img.height());
     let side = FLOOR_PATCH.min(w).min(h);
     let (nx, ny) = (FLOOR_PATCHES.0.min(w / side).max(1), FLOOR_PATCHES.1.min(h / side).max(1));
@@ -1429,7 +1417,7 @@ fn noise_floor(
                 w: side,
                 h: side,
             };
-            let area = detail_area(img, &key, part);
+            let area = detail_area(img, s, part);
             let l = match whole {
                 Some(all) => {
                     let (aw, iw) = (area.w as usize, w as usize);
@@ -1442,8 +1430,8 @@ fn noise_floor(
                 None => {
                     let field = MaskField::build(source, img, &s.masks, area);
                     let mut planes =
-                        <[Vec<f32>; 3]>::clone(&*developed(source, img, &key, area, field, false, stop)?);
-                    denoise(&mut planes, area.w as usize, area.h as usize, &key.detail, scale);
+                        <[Vec<f32>; 3]>::clone(&*developed(source, img, s, area, field, false, stop)?);
+                    after(&mut planes, area.w as usize, area.h as usize);
                     let [l, ..] = planes;
                     l
                 }
@@ -1453,7 +1441,74 @@ fn noise_floor(
             patches.push((l, area.w as usize, area.h as usize, inner));
         }
     }
-    let floor = Arc::new(NoiseFloor::measure(&patches));
+    Some(patches)
+}
+
+/// The settings a measurement of the developed photo depends on: `s` with this `detail`
+/// and without grain (which comes after).
+fn measured_for(s: &DevelopSettings, detail: Detail) -> DevelopSettings {
+    let effects = Effects {
+        grain_amount: 0.0,
+        grain_size: Effects::default().grain_size,
+        grain_roughness: Effects::default().grain_roughness,
+        ..s.effects.clone()
+    };
+    DevelopSettings { detail, effects, ..s.clone() }
+}
+
+/// How strong the grain of `img` is at each of its sizes, developed as `s` says up to
+/// Detail: what Grain Reduction works from. Kept until something before Detail changes.
+/// `whole`: the whole image's lightness developed up to Detail, when the render at hand
+/// has it. `None` once `stop` says so.
+fn grain_bands(
+    source: &WorkingImage,
+    img: &WorkingImage,
+    s: &DevelopSettings,
+    whole: Option<&[f32]>,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Arc<GrainBands>> {
+    let key = measured_for(s, Detail::default());
+    if let Some(bands) = img.render_cache.grain_bands.get(&key) {
+        return Some(bands);
+    }
+    let bands = Arc::new(GrainBands::measure(
+        &patches(source, img, s, whole, &|_, _, _| {}, stop)?,
+        render_scale(img),
+    ));
+    img.render_cache.grain_bands.put(key, bands.clone());
+    super::perf::mark("grain bands");
+    Some(bands)
+}
+
+/// How strong the grain and noise of `img` are where sharpening gets it (developed as `s`
+/// says, after noise and grain reduction, with the grain `bands` say it has), for
+/// sharpening to leave them alone. Kept until something it depends on changes (the
+/// Sharpening sliders do not). `whole`: the whole image's lightness after noise
+/// reduction, when the render at hand has it. `None` once `stop` says so.
+fn noise_floor(
+    source: &WorkingImage,
+    img: &WorkingImage,
+    s: &DevelopSettings,
+    bands: Option<&GrainBands>,
+    whole: Option<&[f32]>,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Arc<NoiseFloor>> {
+    let plain = Detail::default();
+    let detail = Detail {
+        sharpen_amount: plain.sharpen_amount,
+        sharpen_radius: plain.sharpen_radius,
+        sharpen_detail: plain.sharpen_detail,
+        sharpen_masking: plain.sharpen_masking,
+        ..s.detail.clone()
+    };
+    let key = measured_for(s, detail);
+    if let Some(floor) = img.render_cache.noise_floor.get(&key) {
+        return Some(floor);
+    }
+    let scale = render_scale(img);
+    let after =
+        |planes: &mut [Vec<f32>; 3], w: usize, h: usize| denoise(planes, w, h, &key.detail, scale, bands);
+    let floor = Arc::new(NoiseFloor::measure(&patches(source, img, &key, whole, &after, stop)?));
     img.render_cache.noise_floor.put(key, floor.clone());
     super::perf::mark("noise floor");
     Some(floor)
@@ -1485,12 +1540,23 @@ impl Detailed {
         if stop() {
             return None;
         }
+        let all = area == Region::whole(img);
+        // The photo's grain, when it is to be reduced.
+        let bands = if s.detail.grain > 0.0 {
+            Some(grain_bands(source, img, s, all.then_some(developed[0].as_slice()), stop)?)
+        } else {
+            None
+        };
         let mut planes = <[Vec<f32>; 3]>::clone(&developed);
-        denoise(&mut planes, aw, ah, &s.detail, scale);
-        // The photo's grain, when sharpening is to leave it alone.
+        denoise(&mut planes, aw, ah, &s.detail, scale, bands.as_deref());
+        super::perf::mark("noise and grain");
+        if stop() {
+            return None;
+        }
+        // And what is left of it, when sharpening is to leave it alone.
         let floor = if s.detail.sharpen_protect && sharpens {
-            let all = (area == Region::whole(img)).then_some(planes[0].as_slice());
-            Some(noise_floor(source, img, s, all, stop)?)
+            let whole = all.then_some(planes[0].as_slice());
+            Some(noise_floor(source, img, s, bands.as_deref(), whole, stop)?)
         } else {
             None
         };

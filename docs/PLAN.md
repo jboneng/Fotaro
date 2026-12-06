@@ -626,6 +626,17 @@ All nine steps of the Basic panel plan are done.
       around a pixel. Every part of a photo and its export use the same measurement. Alt
       on Masking shows what is left out. Cost on a 1536 px view: a Sharpening slider 9 →
       14 ms, another slider 21 → 31 ms.
+- [x] Grain Reduction (Amount, and Size: up to which size of grain). For film scans that
+      came out grainier than the film should be. How strong the photo's grain is at each
+      of four sizes (about 1, 2, 4 and 8 pixels) and each level of lightness is measured on
+      the same 24 patches (kept while the two sliders move). The picture is smoothed size
+      by size, each pixel only with the neighbours it belongs with (within 3 times the
+      grain's strength, so edges stay as sharp), and of what each size took out the
+      slider's share is taken from the photo. A speck alone among its neighbours goes
+      with them. Before the noise reductions and sharpening. On the test photo: grain
+      5.98 → 3.91 at Amount 50 → 2.23 at 100 (1.12 with Size 100), edge steps 100.1 → 99.8,
+      fine texture 91% kept. Cost on a 1536 px view: its own sliders 19 ms, another
+      slider 22 → 50 ms.
 
 ## Develop: Transform
 - [x] Stage 1, Manual Transform: Vertical and Horizontal (keystone: the photo is turned

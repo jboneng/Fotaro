@@ -536,6 +536,12 @@ impl DevelopSettings {
             for p in DetailParam::SHARPENING.into_iter().chain(DetailParam::NOISE) {
                 eat(p.get(&self.detail).to_bits());
             }
+            // (Only when set: what was hashed before Grain Reduction existed stays.)
+            if DetailParam::GRAIN.iter().any(|p| p.get(&self.detail) != p.get(&Detail::default())) {
+                for p in DetailParam::GRAIN {
+                    eat(p.get(&self.detail).to_bits());
+                }
+            }
             if self.detail.sharpen_protect {
                 eat(0x6a_a1);
             }
@@ -705,11 +711,8 @@ impl DevelopSettings {
             };
         }
         if self.detail != old.detail {
-            let changed: Vec<DetailParam> = DetailParam::SHARPENING
-                .into_iter()
-                .chain(DetailParam::NOISE)
-                .filter(|p| p.get(&self.detail) != p.get(&old.detail))
-                .collect();
+            let changed: Vec<DetailParam> =
+                DetailParam::ALL.into_iter().filter(|p| p.get(&self.detail) != p.get(&old.detail)).collect();
             return match changed.as_slice() {
                 [p] => {
                     let s = Slider::Detail(*p);

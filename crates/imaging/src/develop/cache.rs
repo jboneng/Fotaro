@@ -103,6 +103,9 @@ pub(super) struct RenderCache {
     /// How strong the photo's grain is where sharpening gets it: the settings without
     /// Sharpening (and grain).
     pub noise_floor: Slot<DevelopSettings, super::detail::NoiseFloor>,
+    /// How strong the photo's grain is at each of its sizes: the settings without Detail
+    /// (and grain).
+    pub grain_bands: Slot<DevelopSettings, super::detail::GrainBands>,
 }
 
 impl std::fmt::Debug for RenderCache {

@@ -30,6 +30,20 @@ pub struct Detail {
     pub color: f32,
     pub color_detail: f32,
     pub color_smoothness: f32,
+    /// Grain reduction: how much of the photo's film grain is taken out (0..100), and up
+    /// to how large its clumps are (0..100: the finest only .. all sizes).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub grain: f32,
+    #[serde(skip_serializing_if = "is_fifty")]
+    pub grain_size: f32,
+}
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
+fn is_fifty(v: &f32) -> bool {
+    *v == 50.0
 }
 
 impl Default for Detail {
@@ -48,6 +62,8 @@ impl Default for Detail {
             color: 0.0,
             color_detail: 50.0,
             color_smoothness: 50.0,
+            grain: 0.0,
+            grain_size: 50.0,
         }
     }
 }
@@ -60,7 +76,7 @@ impl Detail {
     }
 
     pub fn is_active(&self) -> bool {
-        self.sharpen_amount > 0.0 || self.luminance > 0.0 || self.color > 0.0
+        self.sharpen_amount > 0.0 || self.luminance > 0.0 || self.color > 0.0 || self.grain > 0.0
     }
 
     /// Pixels around a region the filters reach into, at `scale` (rendered pixels per
@@ -73,7 +89,11 @@ impl Detail {
             if self.sharpen_masking > 0.0 && scale < 1.0 { (3.0 * WIDE).ceil() as usize + 2 } else { 0 };
         // (And telling grain from edges, a pixel.)
         let masking = masking.max(if self.sharpen_protect { 7 } else { 0 });
+        // Grain reduction reaches twice each of its spacings, one after the other.
+        let grain =
+            if self.grain > 0.0 { 2 * grain_spacings(scale).iter().map(|s| s.1).sum::<usize>() } else { 0 };
         (((sharpen.max(color).max(3.0) * scale).ceil() as usize) * 2 + 3 * self.grid(scale) + 2).max(masking)
+            + grain
     }
 
     /// The grid a region's filtered area must start on (colour noise reduction works in
@@ -96,11 +116,13 @@ pub enum DetailParam {
     Color,
     ColorDetail,
     ColorSmoothness,
+    GrainReduction,
+    GrainReductionSize,
 }
 
 impl DetailParam {
     /// Every one, in the panel's order.
-    pub const ALL: [DetailParam; 10] = [
+    pub const ALL: [DetailParam; 12] = [
         Self::SharpenAmount,
         Self::SharpenRadius,
         Self::SharpenDetail,
@@ -111,6 +133,8 @@ impl DetailParam {
         Self::Color,
         Self::ColorDetail,
         Self::ColorSmoothness,
+        Self::GrainReduction,
+        Self::GrainReductionSize,
     ];
 
     pub const SHARPENING: [DetailParam; 4] =
@@ -123,6 +147,7 @@ impl DetailParam {
         Self::ColorDetail,
         Self::ColorSmoothness,
     ];
+    pub const GRAIN: [DetailParam; 2] = [Self::GrainReduction, Self::GrainReductionSize];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -134,12 +159,20 @@ impl DetailParam {
             Self::LuminanceContrast => "Contrast",
             Self::Color => "Color",
             Self::ColorSmoothness => "Smoothness",
+            Self::GrainReduction => "Amount",
+            Self::GrainReductionSize => "Size",
         }
     }
 
-    /// The History name's group ("Sharpening", "Noise Reduction").
+    /// The History name's group ("Sharpening", "Noise Reduction", "Grain Reduction").
     pub fn group(self) -> &'static str {
-        if Self::SHARPENING.contains(&self) { "Sharpening" } else { "Noise Reduction" }
+        if Self::SHARPENING.contains(&self) {
+            "Sharpening"
+        } else if Self::GRAIN.contains(&self) {
+            "Grain Reduction"
+        } else {
+            "Noise Reduction"
+        }
     }
 
     pub fn range(self) -> (f32, f32) {
@@ -162,6 +195,8 @@ impl DetailParam {
             Self::Color => &d.color,
             Self::ColorDetail => &d.color_detail,
             Self::ColorSmoothness => &d.color_smoothness,
+            Self::GrainReduction => &d.grain,
+            Self::GrainReductionSize => &d.grain_size,
         }
     }
 
@@ -177,6 +212,8 @@ impl DetailParam {
             Self::Color => &mut d.color,
             Self::ColorDetail => &mut d.color_detail,
             Self::ColorSmoothness => &mut d.color_smoothness,
+            Self::GrainReduction => &mut d.grain,
+            Self::GrainReductionSize => &mut d.grain_size,
         }
     }
 }
@@ -512,6 +549,210 @@ fn edge_strength(l: &[f32], blurred: &[f32], w: usize, h: usize, radius: f32, sc
     e
 }
 
+/// How many sizes of grain are told apart: clumps about 1, 2, 4 and 8 full-size pixels
+/// across.
+pub(super) const BANDS: usize = 4;
+/// How far apart in lightness two pixels may be and still be averaged together, in times
+/// the grain's own strength there: more apart, and there is an edge between them.
+const GRAIN_RANGE: f32 = 3.0;
+/// The same for colour (Oklab a and b), a fixed distance: colour grain is weak next to a
+/// change of colour.
+const GRAIN_COLOUR: f32 = 0.03;
+
+/// The sizes of grain a render at `scale` (rendered pixels per full-size pixel) has: which
+/// of the [`BANDS`], and how many rendered pixels apart its neighbours are taken. The
+/// finest are not in a small render at all (it averaged them away).
+fn grain_spacings(scale: f32) -> Vec<(usize, usize)> {
+    (0..BANDS)
+        .filter_map(|k| {
+            let apart = (1 << k) as f32 * scale;
+            (apart >= 0.5).then(|| (k, (apart.round() as usize).max(1)))
+        })
+        .collect()
+}
+
+/// The planes `p` (`w × h`; lightness first) smoothed over 5 × 5 pixels `apart` from each
+/// other. With a `range` (how far apart in lightness pixels still belong together, at
+/// each level of lightness), only with those of its neighbours a pixel belongs with:
+/// edges stay where they are and as sharp, and what is smoothed away next to one is
+/// smoothed away as much as anywhere (no fringe of grain along edges). And where the
+/// range says so, a speck that stands alone among its neighbours is smoothed with them all
+/// (only at the finest sizes: further apart, the pixels of a soft edge stand alone too).
+fn smoothed<const N: usize>(
+    p: [&[f32]; N],
+    w: usize,
+    h: usize,
+    apart: usize,
+    range: Option<(&[f32; LEVELS], bool)>,
+) -> [Vec<f32>; N] {
+    const TAPS: [f32; 5] = [1.0, 4.0, 6.0, 4.0, 1.0];
+    // (The taps' weights together, and the pixel's own.)
+    const WHOLE: f32 = 256.0;
+    const CENTRE: f32 = 36.0;
+    // The share of its neighbours a pixel belongs with: a speck below the first, a part of
+    // the picture from the second.
+    const ALONE: [f32; 2] = [0.04, 0.12];
+    let at = |v: isize, n: usize| v.clamp(0, n as isize - 1) as usize;
+    // Where each tap is, across.
+    let across: Vec<[usize; 5]> = (0..w)
+        .map(|x| std::array::from_fn(|k| at(x as isize + (k as isize - 2) * apart as isize, w)))
+        .collect();
+    let mut out: [Vec<f32>; N] = std::array::from_fn(|_| vec![0.0f32; w * h]);
+    // (The planes' rows side by side, to fill them together.)
+    let mut rows: Vec<Vec<&mut [f32]>> = (0..h).map(|_| Vec::with_capacity(N)).collect();
+    for plane in out.iter_mut() {
+        for (y, row) in plane.chunks_mut(w).enumerate() {
+            rows[y].push(row);
+        }
+    }
+    rows.par_iter_mut().enumerate().for_each(|(y, out)| {
+        let down: [usize; 5] =
+            std::array::from_fn(|j| at(y as isize + (j as isize - 2) * apart as isize, h) * w);
+        for x in 0..w {
+            let i = y * w + x;
+            let here: [f32; N] = std::array::from_fn(|c| p[c][i]);
+            let reach = range.map(|(r, _)| {
+                let (k, t) = level(here[0]);
+                let reach = r[k] + t * (r[(k + 1).min(LEVELS - 1)] - r[k]);
+                1.0 / (reach * reach).max(1e-12)
+            });
+            let (mut sum, mut n) = ([0.0f32; N], 0.0f32);
+            let mut plain = [0.0f32; N];
+            for (j, tj) in TAPS.iter().enumerate() {
+                for (k, tk) in TAPS.iter().enumerate() {
+                    let q = down[j] + across[x][k];
+                    let mut weight = tj * tk;
+                    if let Some(reach) = reach {
+                        let far = p[0][q] - here[0];
+                        let mut apart2 = far * far * reach;
+                        for c in 1..N {
+                            let far = (p[c][q] - here[c]) * (1.0 / GRAIN_COLOUR);
+                            apart2 += far * far;
+                        }
+                        let near = 1.0 / (1.0 + apart2);
+                        weight *= near * near;
+                    }
+                    for c in 0..N {
+                        sum[c] += weight * p[c][q];
+                        plain[c] += tj * tk * p[c][q];
+                    }
+                    n += weight;
+                }
+            }
+            // A pixel hardly any of its neighbours belong with is a speck, not a part of the
+            // picture (a line or a corner has its own kind along it): smoothed with them all.
+            let own = if range.is_some_and(|(_, specks)| specks) {
+                ((n - CENTRE) / (WHOLE - CENTRE) - ALONE[0]) / (ALONE[1] - ALONE[0])
+            } else {
+                1.0
+            };
+            let own = own.clamp(0.0, 1.0);
+            let own = own * own * (3.0 - 2.0 * own);
+            for c in 0..N {
+                out[c][x] = own * sum[c] / n + (1.0 - own) * plain[c] / WHOLE;
+            }
+        }
+    });
+    out
+}
+
+/// How strong the photo's grain is at each of its sizes (see [`BANDS`]) and each level
+/// of lightness: what Grain Reduction takes out, and how it tells grain from the photo.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct GrainBands {
+    by_band: [[f32; LEVELS]; BANDS],
+}
+
+impl GrainBands {
+    /// Measured on `patches` of the photo developed up to Detail, rendered at `scale`
+    /// (each: lightness, width, height and the part to measure: left, top, width,
+    /// height). The lightness is smoothed size by size, and what each step takes away
+    /// is that size's part; its usual strength in a patch, at each level, is the grain's
+    /// where there is nothing else. Which patches those are: as for [`NoiseFloor`].
+    pub(super) fn measure(patches: &[(Vec<f32>, usize, usize, [usize; 4])], scale: f32) -> GrainBands {
+        let mut found: [[Vec<f32>; LEVELS]; BANDS] = Default::default();
+        for (l, w, h, [x0, y0, pw, ph]) in patches {
+            let mut now = l.clone();
+            for (band, apart) in grain_spacings(scale) {
+                let [next] = smoothed([&now], *w, *h, apart, None);
+                let mut at: [Vec<f32>; LEVELS] = Default::default();
+                for y in *y0..y0 + ph {
+                    for x in *x0..x0 + pw {
+                        let i = y * w + x;
+                        at[level(l[i]).0].push((now[i] - next[i]).abs());
+                    }
+                }
+                for (k, v) in at.iter_mut().enumerate() {
+                    if v.len() >= 64 {
+                        let mid = v.len() / 2;
+                        // (A spread from a median: 1.4826 times it.)
+                        found[band][k].push(1.4826 * *v.select_nth_unstable_by(mid, f32::total_cmp).1);
+                    }
+                }
+                now = next;
+            }
+        }
+        let mut by_band = [[f32::NAN; LEVELS]; BANDS];
+        for band in 0..BANDS {
+            for (k, v) in found[band].iter_mut().enumerate() {
+                if !v.is_empty() {
+                    v.sort_by(f32::total_cmp);
+                    let calm = v[(v.len() - 1) / 4];
+                    by_band[band][k] =
+                        v.iter().rev().find(|s| **s <= GRAIN_APART * calm).copied().unwrap_or(v[0]);
+                }
+            }
+            let known: Vec<usize> = (0..LEVELS).filter(|k| by_band[band][*k].is_finite()).collect();
+            for k in 0..LEVELS {
+                if !by_band[band][k].is_finite() {
+                    by_band[band][k] =
+                        known.iter().min_by_key(|j| j.abs_diff(k)).map_or(0.0, |j| by_band[band][*j]);
+                }
+            }
+        }
+        GrainBands { by_band }
+    }
+
+    /// The grain's strength, at each level of lightness, in everything from size `band`
+    /// up: what is still in the picture when the finer sizes are smoothed away.
+    fn from(&self, band: usize) -> [f32; LEVELS] {
+        std::array::from_fn(|k| {
+            (band..BANDS).map(|b| self.by_band[b][k] * self.by_band[b][k]).sum::<f32>().sqrt()
+        })
+    }
+}
+
+/// Grain Reduction on Oklab planes (see [`denoise`]): the picture is smoothed size by
+/// size, never across an edge stronger than the grain (`bands` says how strong that is),
+/// and of what each step takes away, the share the sliders ask for is taken out of the
+/// photo: Amount of the finest, and of the coarser sizes as far as Size reaches. What
+/// is left is the same photo with its grain turned down, not a smoothed one.
+fn reduce_grain(planes: &mut [Vec<f32>; 3], w: usize, h: usize, d: &Detail, scale: f32, bands: &GrainBands) {
+    let (amount, size) = ((d.grain / 100.0).clamp(0.0, 1.0), (d.grain_size / 100.0).clamp(0.0, 1.0));
+    let grey = planes[1].par_iter().chain(planes[2].par_iter()).all(|v| v.abs() < 1e-3);
+    let mut now: Vec<Vec<f32>> = if grey { vec![planes[0].clone()] } else { planes.to_vec() };
+    for (band, apart) in grain_spacings(scale) {
+        let share = amount * (1.0 + 3.0 * size - band as f32).clamp(0.0, 1.0);
+        if share <= 0.0 {
+            break;
+        }
+        let range = bands.from(band).map(|s| GRAIN_RANGE * s);
+        // (A photo without colour has no colour grain: its lightness alone.)
+        let next: Vec<Vec<f32>> = if grey {
+            smoothed([&now[0]], w, h, apart, Some((&range, band < 3))).into()
+        } else {
+            smoothed([&now[0], &now[1], &now[2]], w, h, apart, Some((&range, band < 3))).into()
+        };
+        for c in 0..next.len() {
+            planes[c]
+                .par_iter_mut()
+                .zip(now[c].par_iter().zip(&next[c]))
+                .for_each(|(v, (a, b))| *v -= share * (a - b));
+        }
+        now = next;
+    }
+}
+
 /// Apply Detail to Oklab planes (L, a, b) of a `w × h` image rendered at `scale` rendered
 /// pixels per full-size pixel.
 #[cfg(test)]
@@ -523,13 +764,28 @@ pub(super) fn apply(
     scale: f32,
     view: Option<SharpenView>,
 ) {
-    denoise(planes, w, h, d, scale);
+    denoise(planes, w, h, d, scale, None);
     sharpen(planes, w, h, d, scale, view, None);
 }
 
-/// Detail's noise reduction (see [`apply`]).
-pub(super) fn denoise(planes: &mut [Vec<f32>; 3], w: usize, h: usize, d: &Detail, scale: f32) {
+/// Detail's noise and grain reduction (see [`apply`]). Grain is reduced when `bands` say
+/// how strong the photo's is.
+pub(super) fn denoise(
+    planes: &mut [Vec<f32>; 3],
+    w: usize,
+    h: usize,
+    d: &Detail,
+    scale: f32,
+    bands: Option<&GrainBands>,
+) {
     let px = |full: f32| (full * scale).max(0.0);
+
+    // Grain first: the noise reductions then work on what is left of it.
+    if d.grain > 0.0
+        && let Some(bands) = bands
+    {
+        reduce_grain(planes, w, h, d, scale, bands);
+    }
 
     // Colour noise: smooth a and b, guided by lightness so colour edges along real edges
     // stay. Done in blocks (see `colour_block`); the planes must start on the block grid.
