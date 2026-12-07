@@ -375,6 +375,10 @@ pub(super) fn canvas(
     let extending =
         tool.selected.filter(|_| !subtracting && (tool.area.is_some() || mods.shift || mods.ctrl));
     let erasing = mods.ctrl || (tool.area == Some(true) && !mods.shift);
+    // Alt: a new spot even where one is already (a blemish in what a Remove spot filled in is
+    // healed by a spot on top of it: spots apply in order). Otherwise a click or drag there
+    // selects or moves the spot under it.
+    let over = mods.alt && !subtracting && extending.is_none();
     // The wheel sizes new spots (or the selected one; the brush while editing an area).
     if resp.hover_pos().is_some_and(|p| img_rect.contains(p)) {
         let dy = ui.input(|i| i.smooth_scroll_delta.y);
@@ -399,7 +403,7 @@ pub(super) fn canvas(
     {
         tool.drag = Some(
             match extending.map_or_else(
-                || hit(&c, &st.spots, tool.selected, origin),
+                || hit(&c, &st.spots, tool.selected, origin).filter(|_| !over),
                 |index| Some(RemoveDrag::Extend { index, path: vec![c.photo(origin)], erase: erasing }),
             ) {
                 Some(drag) => {
@@ -530,7 +534,7 @@ pub(super) fn canvas(
             st.spots[index].found = false;
             done = true;
         } else {
-            match hit(&c, &st.spots, tool.selected, p) {
+            match hit(&c, &st.spots, tool.selected, p).filter(|_| !over) {
                 Some(
                     RemoveDrag::Spot { index, .. }
                     | RemoveDrag::Source { index, .. }
@@ -647,8 +651,11 @@ pub(super) fn canvas(
         );
     }
     if let Some(p) = resp.hover_pos().filter(|p| img_rect.contains(*p)) {
-        let under =
-            if extending.is_some() || subtracting { None } else { hit(&c, &st.spots, tool.selected, p) };
+        let under = if extending.is_some() || subtracting || over {
+            None
+        } else {
+            hit(&c, &st.spots, tool.selected, p)
+        };
         match (&tool.drag, under) {
             (None, None) => {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::None);
@@ -924,7 +931,7 @@ pub(super) fn right_panel(app: &mut FotaroApp, ui: &mut egui::Ui) {
         let n = st.spots.len();
         ui.label(RichText::new(format!("{n} spot{}", if n == 1 { "" } else { "s" })).size(12.0).color(theme::TEXT_WEAK));
         ui.label(weak(
-            "Click a blemish to remove it, or paint over it. Remove fills it with what is around it (an AI model, on this computer); Heal and Clone copy from a source: with the spot selected, drag the source outline (the thin one, with the arrow) to choose where from, or press / for another. Drag a spot to move it, a round spot's edge to resize it. Area: Add or Subtract (or Shift+drag, Ctrl+drag) paints the selected spot bigger or smaller. The wheel or [ ] sets the size.",
+            "Click a blemish to remove it, or paint over it. Remove fills it with what is around it (an AI model, on this computer); Heal and Clone copy from a source: with the spot selected, drag the source outline (the thin one, with the arrow) to choose where from, or press / for another. Drag a spot to move it, a round spot's edge to resize it. Hold Alt to click or paint a new spot on top of another (to heal a blemish inside a filled area). Area: Add or Subtract (or Shift+drag, Ctrl+drag) paints the selected spot bigger or smaller. The wheel or [ ] sets the size.",
         ));
     });
     let index = tool.selected;
