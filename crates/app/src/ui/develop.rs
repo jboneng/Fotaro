@@ -33,6 +33,7 @@ const LEFT: &[&str] = &["Navigator", "Presets", "Snapshots", "History", "Collect
 const PLANNED_RIGHT: &[&str] = &[];
 pub(crate) const RIGHT: &[&str] = &[
     "Histogram",
+    "Vectorscope",
     "Basic",
     "Tone Curve",
     "HSL / Color",
@@ -152,17 +153,25 @@ pub fn right(app: &mut FotaroApp, ui: &mut egui::Ui) {
             });
         });
         ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            // The histogram, the vectorscope and the tools stay in view above the panels
+            // that scroll.
+            let mut stack = std::mem::take(&mut app.ui.dev_right);
+            stack.section(ui, Side::Right, "Histogram", RIGHT, true, |ui| {
+                let h = app.session.as_ref().and_then(|s| s.develop.histogram.as_deref());
+                let top = ui.cursor().min;
+                super::sidebars::paint_histogram(ui, h);
+                let hist = Rect::from_min_max(top, egui::pos2(ui.max_rect().right(), ui.cursor().min.y));
+                clipping_triangles(app, ui, hist);
+                super::sidebars::exposure_summary(app, ui);
+            });
+            stack.section(ui, Side::Right, "Vectorscope", RIGHT, true, |ui| {
+                let h = app.session.as_ref().and_then(|s| s.develop.histogram.as_deref());
+                super::sidebars::paint_vectorscope(ui, h);
+            });
+            app.ui.dev_right = stack;
+            super::masking::masking_button(app, ui);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 let mut stack = std::mem::take(&mut app.ui.dev_right);
-                stack.section(ui, Side::Right, "Histogram", RIGHT, true, |ui| {
-                    let h = app.session.as_ref().and_then(|s| s.develop.histogram.as_deref());
-                    let top = ui.cursor().min;
-                    super::sidebars::paint_histogram(ui, h);
-                    let hist = Rect::from_min_max(top, egui::pos2(ui.max_rect().right(), ui.cursor().min.y));
-                    clipping_triangles(app, ui, hist);
-                    super::sidebars::exposure_summary(app, ui);
-                });
-                super::masking::masking_button(app, ui);
                 // Masking replaces the panels with the selected mask's sliders, as in LrC.
                 if app.session.as_ref().is_some_and(|s| s.develop.removing.is_some()) {
                     super::remove::right_panel(app, ui);
@@ -1225,7 +1234,8 @@ fn tone_curve(app: &mut FotaroApp, ui: &mut egui::Ui) {
     painter.rect_filled(rect, 0.0, Color32::from_rgb(0x22, 0x22, 0x22));
     if let Some(h) = &d.histogram {
         // Luminance-ish: the channels' average, faint, behind the curve.
-        let bins: Vec<f32> = (0..256).map(|i| (h[0][i] + h[1][i] + h[2][i]) as f32 / 3.0).collect();
+        let bins: Vec<f32> =
+            (0..256).map(|i| (h.rgb[0][i] + h.rgb[1][i] + h.rgb[2][i]) as f32 / 3.0).collect();
         let peak = bins[1..255].iter().copied().fold(1.0, f32::max);
         for (i, v) in bins.iter().enumerate() {
             let x = rect.left() + rect.width() * i as f32 / 255.0;

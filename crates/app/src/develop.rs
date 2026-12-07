@@ -1144,12 +1144,15 @@ fn present(rgb: &image::RgbImage, paint: bool) -> (egui::ColorImage, Box<Histogr
     let (histogram, dark, bright) = pixels
         .par_chunks_mut(w.max(1))
         .zip(rgb.as_raw().par_chunks(3 * w.max(1)))
+        .enumerate()
         .fold(
-            || (Box::new([[0u32; 256]; 3]), 0usize, 0usize),
-            |(mut hist, mut dark, mut bright), (out, row)| {
-                for (o, p) in out.iter_mut().zip(row.as_chunks::<3>().0) {
-                    for c in 0..3 {
-                        hist[c][p[c] as usize] += 1;
+            || (Histogram::new(), 0usize, 0usize),
+            |(mut hist, mut dark, mut bright), (y, (out, row))| {
+                for (x, (o, p)) in out.iter_mut().zip(row.as_chunks::<3>().0).enumerate() {
+                    hist.count(*p);
+                    // (Colours from every other pixel each way: plenty for the plot.)
+                    if (x | y) & 1 == 0 {
+                        hist.count_colour(*p);
                     }
                     let mut p = *p;
                     if p == [0, 0, 0] {
@@ -1169,13 +1172,9 @@ fn present(rgb: &image::RgbImage, paint: bool) -> (egui::ColorImage, Box<Histogr
             },
         )
         .reduce(
-            || (Box::new([[0u32; 256]; 3]), 0, 0),
+            || (Histogram::new(), 0, 0),
             |(mut a, d1, b1), (b, d2, b2)| {
-                for c in 0..3 {
-                    for (x, y) in a[c].iter_mut().zip(&b[c]) {
-                        *x += y;
-                    }
-                }
+                a.add(&b);
                 (a, d1 + d2, b1 + b2)
             },
         );

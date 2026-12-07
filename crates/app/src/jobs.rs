@@ -175,8 +175,66 @@ impl Job {
     }
 }
 
-/// Per-channel (R, G, B) counts of 8-bit values.
-pub type Histogram = [[u32; 256]; 3];
+/// How many cells across (and down) a [`Histogram`]'s colour plot has.
+pub const SCOPE: usize = 96;
+/// The chroma (Cb or Cr, BT.709, of 0..1 values) at the plot's edge: every colour a
+/// screen shows lies within it (the furthest, pure green and magenta, at 0.595).
+pub const SCOPE_REACH: f32 = 0.6;
+
+/// What a photo's pixels are, counted: how many have each 8-bit value per channel
+/// (R, G, B), and how many have each colour (a vectorscope's plot: Cb across with blue to
+/// the right, Cr down with red at the top, `SCOPE` cells each way; a count stops at
+/// 65535).
+#[derive(Clone)]
+pub struct Histogram {
+    pub rgb: [[u32; 256]; 3],
+    pub chroma: [u16; SCOPE * SCOPE],
+}
+
+impl Histogram {
+    pub fn new() -> Box<Histogram> {
+        Box::new(Histogram { rgb: [[0; 256]; 3], chroma: [0; SCOPE * SCOPE] })
+    }
+
+    /// Count one pixel's values.
+    #[inline]
+    pub fn count(&mut self, p: [u8; 3]) {
+        for c in 0..3 {
+            self.rgb[c][p[c] as usize] += 1;
+        }
+    }
+
+    /// Count one pixel's colour.
+    #[inline]
+    pub fn count_colour(&mut self, p: [u8; 3]) {
+        let [r, g, b] = p.map(|v| f32::from(v) * (1.0 / 255.0));
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let (cb, cr) = ((b - y) * (1.0 / 1.8556), (r - y) * (1.0 / 1.5748));
+        let cell = |v: f32| (((v / SCOPE_REACH + 1.0) * 0.5 * SCOPE as f32) as usize).min(SCOPE - 1);
+        let n = &mut self.chroma[cell(-cr) * SCOPE + cell(cb)];
+        *n = n.saturating_add(1);
+    }
+
+    /// Add what `other` counted.
+    pub fn add(&mut self, other: &Histogram) {
+        for c in 0..3 {
+            for (a, b) in self.rgb[c].iter_mut().zip(&other.rgb[c]) {
+                *a += b;
+            }
+        }
+        for (a, b) in self.chroma.iter_mut().zip(&other.chroma) {
+            *a = a.saturating_add(*b);
+        }
+    }
+
+    /// The colour (sRGB) a cell of the plot stands for, at a middling lightness.
+    pub fn colour_at(cb: f32, cr: f32) -> [u8; 3] {
+        let y = 0.6;
+        let (r, b) = (y + 1.5748 * cr, y + 1.8556 * cb);
+        let g = (y - 0.2126 * r - 0.0722 * b) / 0.7152;
+        [r, g, b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+    }
+}
 
 /// Load (building if needed) the full-resolution preview as a texture-ready image,
 /// scaled down only if it exceeds the GPU's maximum texture size.
@@ -202,11 +260,11 @@ fn load_full(shared: &Shared, photo: &PhotoRef) -> Result<egui::ColorImage> {
 }
 
 fn histogram(rgba: &[u8]) -> Box<Histogram> {
-    let mut h = Box::new([[0u32; 256]; 3]);
+    let mut h = Histogram::new();
     for px in rgba.as_chunks::<4>().0 {
-        h[0][px[0] as usize] += 1;
-        h[1][px[1] as usize] += 1;
-        h[2][px[2] as usize] += 1;
+        let p = [px[0], px[1], px[2]];
+        h.count(p);
+        h.count_colour(p);
     }
     h
 }
@@ -1143,5 +1201,47 @@ mod preview_key_tests {
         assert!(
             develop_settings(Some(&imaging::develop::DevelopSettings::default().to_json()), true).is_some()
         );
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    /// Where a colour lands in the plot: grey in the middle, red up and a little left,
+    /// blue to the right, green down and left; and every colour within the plot.
+    #[test]
+    fn colours_are_counted_where_a_vectorscope_shows_them() {
+        let cell = |p: [u8; 3]| {
+            let mut h = Histogram::new();
+            h.count_colour(p);
+            let i = h.chroma.iter().position(|n| *n == 1).unwrap();
+            ((i % SCOPE) as i32 - SCOPE as i32 / 2, SCOPE as i32 / 2 - (i / SCOPE) as i32)
+        };
+        for grey in [0, 90, 255] {
+            let (x, y) = cell([grey; 3]);
+            assert!(x.abs() <= 1 && y.abs() <= 1, "grey {grey}: {x}, {y}");
+        }
+        let (red, blue, green) = (cell([255, 0, 0]), cell([0, 0, 255]), cell([0, 255, 0]));
+        assert!(red.1 > 30 && red.0 < 0 && red.0 > -15, "red {red:?}");
+        assert!(blue.0 > 30 && blue.1.abs() < 6, "blue {blue:?}");
+        assert!(green.0 < -20 && green.1 < -20, "green {green:?}");
+        // The colours furthest out are not at the plot's edge.
+        for p in [[0, 255, 0], [255, 0, 255]] {
+            let (x, y) = cell(p);
+            assert!(x.abs() < SCOPE as i32 / 2 - 1 && y.abs() < SCOPE as i32 / 2 - 1, "{p:?}: {x}, {y}");
+        }
+        // A cell's colour is the colour counted there.
+        let [r, g, b] = Histogram::colour_at(-0.1, 0.3);
+        assert!(r > g && r > b, "{r} {g} {b}");
+        // Counts add up, and stop at the most a cell holds.
+        let mut a = Histogram::new();
+        a.count([10, 20, 30]);
+        a.chroma[5] = u16::MAX - 1;
+        let mut b = Histogram::new();
+        b.count([10, 0, 30]);
+        b.chroma[5] = 9;
+        a.add(&b);
+        assert_eq!((a.rgb[0][10], a.rgb[1][20], a.rgb[1][0], a.chroma[5]), (2, 1, 1, u16::MAX));
     }
 }

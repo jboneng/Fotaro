@@ -12,7 +12,7 @@ use crate::platform;
 use catalog::IptcField;
 
 pub(crate) const LEFT: &[&str] = &["Navigator", "Catalog", "Folders", "Collections"];
-pub const RIGHT: &[&str] = &["Histogram", "Keywording", "Keyword List", "Metadata"];
+pub const RIGHT: &[&str] = &["Histogram", "Vectorscope", "Keywording", "Keyword List", "Metadata"];
 
 fn weak(text: impl Into<String>) -> RichText {
     RichText::new(text).color(theme::TEXT_WEAK)
@@ -570,11 +570,18 @@ fn folder_menu(
 }
 
 pub fn right(app: &mut FotaroApp, ui: &mut egui::Ui) {
+    // The histogram and the vectorscope stay in view above the panels that scroll.
+    let mut stack = std::mem::take(&mut app.ui.right);
+    stack.section(ui, Side::Right, "Histogram", RIGHT, true, |ui| {
+        super::layout::timed("histogram", || histogram(app, ui))
+    });
+    stack.section(ui, Side::Right, "Vectorscope", RIGHT, false, |ui| {
+        let h = app.session.as_ref().and_then(|s| s.active.and_then(|id| s.histograms.get(&id)));
+        paint_vectorscope(ui, h.map(|h| &**h));
+    });
+    app.ui.right = stack;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         let mut stack = std::mem::take(&mut app.ui.right);
-        stack.section(ui, Side::Right, "Histogram", RIGHT, true, |ui| {
-            super::layout::timed("histogram", || histogram(app, ui))
-        });
         stack.section(ui, Side::Right, "Keywording", RIGHT, true, |ui| super::keywords::keywording(app, ui));
         stack.section(ui, Side::Right, "Keyword List", RIGHT, true, |ui| {
             super::layout::timed("keyword list", || super::keywords::keyword_list(app, ui))
@@ -595,35 +602,166 @@ fn histogram(app: &mut FotaroApp, ui: &mut egui::Ui) {
     exposure_summary(app, ui);
 }
 
-/// The histogram graph (R, G, B overlaid), or an empty box.
+/// The histogram graph, or an empty box. As LrC draws it: each channel a filled shape,
+/// and where they lie over each other the colour they make together (red and green
+/// yellow, green and blue cyan, red and blue magenta, all three grey).
 pub(super) fn paint_histogram(ui: &mut egui::Ui, h: Option<&crate::jobs::Histogram>) {
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 90.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 110.0), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, Color32::from_rgb(0x22, 0x22, 0x22));
-    if let Some(h) = h {
-        // Ignore the extreme bins when scaling so clipped highlights don't flatten the curve.
-        let peak = h.iter().flat_map(|c| c[1..255].iter()).copied().max().unwrap_or(1).max(1) as f32;
-        let colors = [
-            Color32::from_rgba_unmultiplied(220, 70, 70, 110),
-            Color32::from_rgba_unmultiplied(80, 200, 80, 110),
-            Color32::from_rgba_unmultiplied(80, 120, 230, 110),
+    painter.rect_filled(rect, 0.0, Color32::from_rgb(0x1c, 0x1c, 0x1c));
+    let Some(h) = h else { return };
+    // Smoothed a little: counts of 8-bit values are ragged after strong edits.
+    let smooth: [Vec<f32>; 3] = std::array::from_fn(|c| {
+        let at = |i: isize| h.rgb[c][i.clamp(0, 255) as usize] as f32;
+        (0..256isize)
+            .map(|i| (at(i - 2) + 4.0 * at(i - 1) + 6.0 * at(i) + 4.0 * at(i + 1) + at(i + 2)) / 16.0)
+            .collect()
+    });
+    // The extreme values are left out of the scale, so clipped highlights don't flatten
+    // the rest.
+    let peak = smooth.iter().flat_map(|c| c[2..254].iter()).copied().fold(1.0, f32::max);
+    // What is on top of each other, by which channels: [alone, with the next, all].
+    const ALONE: [Color32; 3] =
+        [Color32::from_rgb(214, 62, 52), Color32::from_rgb(64, 168, 70), Color32::from_rgb(52, 104, 220)];
+    // (Indexed by the channel that is NOT there.)
+    const PAIR: [Color32; 3] =
+        [Color32::from_rgb(70, 190, 200), Color32::from_rgb(196, 78, 196), Color32::from_rgb(214, 200, 66)];
+    const ALL: Color32 = Color32::from_rgb(200, 200, 200);
+    let mut mesh = egui::Mesh::default();
+    let step = rect.width() / 256.0;
+    for i in 0..256 {
+        let (x0, x1) = (rect.left() + step * i as f32, rect.left() + step * (i + 1) as f32);
+        let y = |v: f32| rect.bottom() - rect.height() * (v / peak).min(1.0) * 0.97;
+        // The channels from lowest to highest here.
+        let mut order = [0usize, 1, 2];
+        order.sort_by(|a, b| smooth[*a][i].total_cmp(&smooth[*b][i]));
+        let levels = order.map(|c| y(smooth[c][i]));
+        let bands = [
+            (rect.bottom(), levels[0], ALL),
+            (levels[0], levels[1], PAIR[order[0]]),
+            (levels[1], levels[2], ALONE[order[2]]),
         ];
-        for (channel, color) in h.iter().zip(colors) {
-            let mut points = vec![rect.left_bottom()];
-            for (i, &v) in channel.iter().enumerate() {
-                let x = rect.left() + rect.width() * i as f32 / 255.0;
-                let y = rect.bottom() - rect.height() * (v as f32 / peak).min(1.0) * 0.95;
-                points.push(egui::pos2(x, y));
-            }
-            points.push(rect.right_bottom());
-            // Draw as thin vertical bars (robust for non-convex shapes).
-            for w in points.windows(2) {
-                painter.line_segment(
-                    [egui::pos2(w[1].x, rect.bottom()), w[1]],
-                    egui::Stroke::new(rect.width() / 255.0 + 0.5, color),
+        for (bottom, top, colour) in bands {
+            if bottom - top > 0.01 {
+                mesh.add_colored_rect(
+                    Rect::from_min_max(egui::pos2(x0, top), egui::pos2(x1, bottom)),
+                    colour,
                 );
             }
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// The vectorscope, or an empty one: the photo's colours plotted by hue (the angle) and
+/// saturation (how far out), as LrC shows them. Around it the hues, with the six pure
+/// colours marked on the ring and where each lies at full strength on its line; and the
+/// line skin tones fall along.
+pub(super) fn paint_vectorscope(ui: &mut egui::Ui, h: Option<&crate::jobs::Histogram>) {
+    use crate::jobs::{Histogram, SCOPE, SCOPE_REACH};
+    let width = ui.available_width();
+    let side = width.min(230.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, side), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, Color32::from_rgb(0x1c, 0x1c, 0x1c));
+    let centre = rect.center();
+    let radius = side * 0.5 - 12.0;
+    // Where a colour is drawn (red up, blue to the right).
+    let at = |cb: f32, cr: f32| centre + egui::vec2(cb, -cr) * (radius / SCOPE_REACH);
+    let colour = |cb: f32, cr: f32| {
+        let [r, g, b] = Histogram::colour_at(cb, cr);
+        Color32::from_rgb(r, g, b)
+    };
+    // The ring, in the hue each direction is.
+    const STEPS: usize = 90;
+    for k in 0..STEPS {
+        let angle = |k: usize| k as f32 / STEPS as f32 * std::f32::consts::TAU;
+        let (a, b) = (angle(k), angle(k + 1));
+        let mid = (a + b) * 0.5;
+        let on_ring = |t: f32| at(SCOPE_REACH * t.cos(), SCOPE_REACH * t.sin());
+        painter.line_segment(
+            [on_ring(a), on_ring(b)],
+            egui::Stroke::new(1.5, colour(0.3 * mid.cos(), 0.3 * mid.sin()).gamma_multiply(0.75)),
+        );
+    }
+    // The pure colours: a dashed line out to the ring, a tick where the colour itself
+    // lies, and a dot on the ring.
+    let faint = egui::Stroke::new(1.0, Color32::from_gray(0x78));
+    for rgb in [
+        [1.0f32, 0.0, 0.0],
+        [1.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 1.0, 1.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 1.0, 0.0],
+    ] {
+        let y = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        let (cb, cr) = ((rgb[2] - y) / 1.8556, (rgb[0] - y) / 1.5748);
+        let far = (cb * cb + cr * cr).sqrt();
+        let (dx, dy) = (cb / far, cr / far);
+        let end = at(SCOPE_REACH * dx, SCOPE_REACH * dy);
+        painter.extend(egui::Shape::dashed_line(&[centre, end], faint, 4.0, 4.0));
+        let tick = egui::vec2(-dy, -dx) * 4.0;
+        painter.line_segment([at(cb, cr) - tick, at(cb, cr) + tick], faint);
+        let dot = Color32::from_rgb(
+            (rgb[0] * 225.0) as u8 + 30,
+            (rgb[1] * 225.0) as u8 + 30,
+            (rgb[2] * 225.0) as u8 + 30,
+        );
+        painter.circle_filled(end, 4.0, dot);
+    }
+    // Skin tones: along 123° whatever their lightness.
+    let skin = 123.0f32.to_radians();
+    let end = at(SCOPE_REACH * skin.cos(), SCOPE_REACH * skin.sin());
+    painter.line_segment([centre, end], egui::Stroke::new(1.2, Color32::from_gray(0xd0)));
+    // (A head and shoulders past its end.)
+    let head = end + (end - centre).normalized() * 11.0;
+    let pale = egui::Stroke::new(1.0, Color32::from_gray(0xb0));
+    painter.circle_stroke(head - egui::vec2(0.0, 2.5), 2.5, pale);
+    painter.add(egui::Shape::line(
+        vec![
+            head + egui::vec2(-5.0, 6.0),
+            head + egui::vec2(-3.5, 1.5),
+            head + egui::vec2(3.5, 1.5),
+            head + egui::vec2(5.0, 6.0),
+        ],
+        pale,
+    ));
+    let Some(h) = h else { return };
+    // The colours: each cell in its own colour, brighter the more of the photo has it.
+    let peak = h.chroma.iter().copied().max().unwrap_or(1).max(1) as f32;
+    let cell = 2.0 * radius / SCOPE as f32;
+    let corner = centre - egui::vec2(radius, radius);
+    let mut mesh = egui::Mesh::default();
+    for (i, &n) in h.chroma.iter().enumerate() {
+        if n == 0 {
+            continue;
+        }
+        let (x, y) = ((i % SCOPE) as f32, (i / SCOPE) as f32);
+        let value = |v: f32| ((v + 0.5) / SCOPE as f32 * 2.0 - 1.0) * SCOPE_REACH;
+        let (cb, cr) = (value(x), -value(y));
+        let strength = (1.0 + f32::from(n)).ln() / (1.0 + peak).ln();
+        // Towards white where most of the photo is, as light adds up on a scope.
+        let own = colour(cb, cr);
+        let mix = |v: u8| (f32::from(v) + (255.0 - f32::from(v)) * strength * strength * 0.7) as u8;
+        let shown =
+            Color32::from_rgb(mix(own.r()), mix(own.g()), mix(own.b())).gamma_multiply(0.3 + 0.7 * strength);
+        let min = corner + egui::vec2(x, y) * cell;
+        mesh.add_colored_rect(Rect::from_min_size(min, egui::vec2(cell, cell)), shown);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    // Under the pointer: the hue and saturation there.
+    if let Some(p) = resp.hover_pos() {
+        let v = (p - centre) / (radius / SCOPE_REACH);
+        let (cb, cr) = (v.x, -v.y);
+        let far = (cb * cb + cr * cr).sqrt();
+        if far <= SCOPE_REACH {
+            let angle = cr.atan2(cb).to_degrees().rem_euclid(360.0);
+            resp.on_hover_text(format!(
+                "{angle:.0}°, {:.0}% out. Skin tones lie along the white line.",
+                far / SCOPE_REACH * 100.0
+            ));
         }
     }
 }
